@@ -5,7 +5,11 @@
 - Experimental, off by default: write the game's two-motor vibration to the
   DS4 over the console's Bluetooth link. Enabled by an empty
   `/data/poords4/ds4-rumble`. See [usage](docs/USAGE.md#experimental-bluetooth-rumble)
-  for the risks. Not yet tested on a console.
+  for the risks. The first console test (13.60) failed: no vibration, and no
+  controller connected until a restart. Since then pending reads are no longer
+  cancelled, only known Bluetooth chips are used, and rumble turns itself off
+  when the pad stops answering during the start-up test. Not tested on a console
+  since.
 - Experimental, off by default: turn a game's DualSense haptic audio into the
   DS4's two motor speeds. Enabled by `/data/poords4/ds4-haptics` in addition to
   the file above. See [usage](docs/USAGE.md#experimental-haptics). Not yet

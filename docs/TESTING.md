@@ -27,9 +27,12 @@ transfers. It covers the following behavior.
 - Trigger request/query guards and concurrent per-player cache publication.
 - Active DS4 vibration routing, menu suppression and old requests during recovery.
 - Optional Bluetooth rumble against a modeled chip: report layout and CRC, link
-  detection, two pads, reconnects, pads that drop off, a stuck reader, stuck or
-  missing hardware, motors stopped on menus, session end and shutdown, the
-  pad's own input interval kept, short pulses, and the time to the first report.
+  detection, two pads, reconnects, pads that drop off, a stuck reader, stuck,
+  missing or unknown hardware, motors stopped on menus, session end and
+  shutdown, the pad's own input interval kept, short pulses, and the time to the
+  first report. Every case fails if a transfer is cancelled, or if the chip is
+  closed while one is pending. The model does not show how a real chip or the
+  system's driver reacts.
 - Optional haptics against a modeled game whose blocks end at a page that cannot
   be read: arguments passed on, block lengths of 256 to 2048 frames, games that
   send with gaps, audio in another format, hits, sides, and the end of an

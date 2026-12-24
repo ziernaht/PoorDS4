@@ -97,7 +97,10 @@ from [Raid-evel's ds4-rumble-0.3.0 branch](https://github.com/Raid-evel/PoorDS4/
 (1034ddf, GPL-3.0-or-later), including its console findings. That work credits
 AnyPad PS5 by elmonomalvad0 (GPL-3.0-or-later) for the way to the console's
 Bluetooth chip, without including its source, and the PS Developer Wiki
-("DS4-BT") for the output report.
+("DS4-BT") for the output report. That pending transfers must not be cancelled
+was learned from BossQuickDock by ramalhoboss (GPL-3.0), and the Marvell/NXP
+chip's descriptor from an AnyPad fork by brunocdasilva79-dev. No code of either
+is included, but the check models that descriptor.
 
 The experimental haptics (`payload/haptic_tap_game.h`, `payload/ds4_haptics.h`)
 use the hook, the integer sample conversion, the shaping rule and its constants

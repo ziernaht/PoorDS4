@@ -87,19 +87,34 @@ PoorDS4 then also writes the game's ordinary two-motor commands
 A game that only uses DualSense haptics stays silent, unless
 [haptics](#experimental-haptics) are turned on as well.
 
-When a DS4 is connected, both motors turn for half a second and the message
-**PoorDS4: DualShock 4 rumble ready** appears. This happens once per start,
-before any game, and shows that the Bluetooth part works.
+About two seconds after a DS4 is connected, both motors should turn for half a
+second. About two seconds later the message **PoorDS4: rumble test sent. Did the
+DualShock 4 vibrate?** appears. This happens once per start, before any game.
+The message means that the chip took the test and that the pad still sends
+input. Only you can tell whether it moved.
+
+If the pad's input ends during this test, the message is **PoorDS4: DualShock 4
+stopped answering, rumble is off** and nothing more is written until PoorDS4 is
+started again. If no controller connects after that, restart the console and
+remove the file.
 
 Known limits and risks:
 
-- It opens the console's Bluetooth chip beside the system's driver. The branch
-  it is based on reported three lock-ups in which every controller stopped
-  responding until the console was restarted, and one shutdown after rest
-  mode. The cause is unknown. Save your game first and avoid rest mode while
-  it is on.
-- Only 13.42 with a CUH-ZCT2 class DS4 (`054c:09cc`) was reported to work,
-  with the original version. This version has not been tested on a console.
+- It opens the console's Bluetooth chip beside the system's driver. This can
+  stop every controller, DualSense included, until the console is restarted.
+  It happened on the first console test of this version (13.60, a DS4 with the
+  id `054c:05c4`): no vibration, and no controller connected any more. The
+  branch it is based on reported three such cases, and one shutdown after rest
+  mode. Save your game first and avoid rest mode while it is on.
+- The likely cause is that the writer cancelled reads that were still pending
+  in the chip. [BossQuickDock](https://github.com/ramalhoboss/BossQuickDock)
+  found and fixed the same failure that way. This version no longer cancels
+  anything, which has not been tested on a console yet.
+- PS5s have different Bluetooth chips. Only `0e8d:3603` (MediaTek) and
+  `1286:2059` (Marvell/NXP) are used. On any other, such as `0e8d:3605` in the
+  PS5 Pro, rumble stays off.
+- Only the original version was reported to make a pad vibrate: on 13.42, chip
+  `0e8d:3603`, with a CUH-ZCT2 class DS4 (`054c:09cc`).
 - The pad is recognized by its input, so rumble starts only while exactly one
   DS4 is connected. It stays with that pad when others join.
 - Nothing is written while the pad sends no input, for example out of range.
@@ -111,13 +126,17 @@ Known limits and risks:
 | Line | Meaning |
 | --- | --- |
 | `off, no /data/poords4/ds4-rumble` | The file was missing at startup. |
-| `writer stopped: Bluetooth chip not opened, nodes ...` | No usable chip. The numbers are the errors of each device; `x` is another kind of device. |
-| `look=1 link=0x...` | The pad's link was found. `link=0xffff` means it was not. |
+| `chip open nodes 0.2=1286:2059/81/01` | The chip, and its endpoints for data from and to the pads. |
+| `writer stopped: Bluetooth chip not opened, nodes ...` | No usable chip. The numbers are the errors of each device; `x` is another kind of device, and a `?` after a chip means that it is not one of the two known ones. |
+| `look=1 link=0x...` | The pad's link was found. `link=0xffff` means it was not. `pending=1` means that a read is left to end by itself. |
 | `interval_us=N ... interval_sent=N` | How often the pad sends input, in microseconds, and the value sent back to it in milliseconds so that this stays as it is. `pairs=0` means it could not be measured; then 8 is sent. |
-| `writer ready` | The chip took the test reports. |
+| `the pad goes on after the reads; test vibration` | The pad still sent input two seconds after the chip was read. The test reports follow. |
+| `writer test done, the pad goes on` | It also did two seconds after the test reports. |
+| `writer stopped: the pad's input ended after ...` | `the chip was read` or `test reports`: the step after which the pad stopped. |
 | `pad input stopped` / `back` | The pad sent nothing for 0.2 seconds, so writing paused. |
 | `session vibrations=N strongest=L/S route_failed=0 slowest_us=N` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. `route_failed=1` means that the console refused its own vibration call, which ends this part of rumble for that session. Haptics do not depend on it. `slowest_us` is the longest time that this work held up the input loop, in microseconds. |
-| `writer closed written=N failed=N` | The chip is closed again. |
+| `chip kept open: pending read=N report=N` | A transfer has not ended. The chip is closed when it does, because closing would cancel it. |
+| `writer closed=1 written=N failed=N` | The chip is closed again. `closed=0`: PoorDS4 ended while a transfer was pending. |
 
 ### Experimental haptics
 

@@ -13,9 +13,8 @@
  *
  * Reported by Raid-evel on one PS5 on 13.42 (MediaTek 0e8d:3603 at
  * /dev/ugen0.2, DualShock 4 054c:09cc), and kept here unchanged:
- *  - The first bulk OUT (0x01) takes HCI commands. ACL data goes to the OUT
- *    numbered like the ACL IN (0x02 with 0x82). Without such an endpoint
- *    nothing is written at all.
+ *  - On that chip the first bulk OUT (0x01) does not take ACL data. It goes to
+ *    the OUT numbered like the ACL IN (0x02 with 0x82).
  *  - The report goes out as SET_REPORT (0x52) on the control channel 0x40
  *    with its CRC seeded with 0xA2. As DATA on the interrupt channel it also
  *    turns the motors, but the pad's speaker loses its sound.
@@ -23,10 +22,25 @@
  *  - Reading the chip takes packets from the system's own reads. Pads
  *    stopped answering until a restart on three occasions, cause unknown.
  *
+ * NEVER CANCEL A TRANSFER. The first version here did, like the original: it
+ * kept four reads pending and stopped them once the pad was found. On a PS5 on
+ * 13.60 (ACL 0x81/0x01, DualShock 4 054c:05c4) the pad's input ended in that
+ * moment, it did not vibrate, and no controller connected until a restart.
+ * BossQuickDock by ramalhoboss (GPL-3.0) had the same failure and names the
+ * reason: a transfer cancelled while the USB controller holds it leaves the
+ * system's Bluetooth stuck until a restart. So USB_FS_STOP is not used, and the
+ * chip is not closed while something is pending, since that cancels it too. A
+ * read that is no longer wanted ends with the next packet and is not repeated.
+ * That this was the cause on that console is likely, not proven.
+ *
  * Different here, to touch the chip as little as possible:
  *  - Nothing is opened until exactly one DualShock 4 is connected.
- *  - The chip is read only to find the pad's link: once per connection, for
- *    400 ms at most, three tries at most.
+ *  - Only the chips in btw_chips[] are used. PS5s have at least three.
+ *  - The chip is read only to find the pad's link, one packet at a time: once
+ *    per connection, for 400 ms and 40 packets at most, three tries at most.
+ *  - The first time, the writer waits after the reads and again after the test
+ *    vibration. If the pad's input ends there, it stops for good, and the log
+ *    tells which of the two came before.
  *  - A report is written when a value changes by 5 % or more, then every
  *    50 ms while a motor turns, instead of every 16 ms.
  *  - The pad keeps the input rate it had. The report carries the interval at
@@ -37,7 +51,7 @@
  *  - Nothing is written while the pad sends no input. Packets for a link that
  *    dropped would pile up in the chip, which all controllers share. The
  *    system cannot count these packets, so it cannot hold them back.
- *  - After a failure the chip is closed for good, not opened again.
+ *  - After a failure the chip is not opened again.
  *  - The writer ends, and closes the chip, as soon as the supervisor sees
  *    sleep, shutdown or a stop request.
  *
@@ -62,7 +76,9 @@
 #define BTW_STEP       12       /* smaller changes wait for the next repeat */
 #define BTW_INTERVAL   8        /* ms, when the pad's own is not known */
 #define BTW_PAIRS      3        /* measurements of it wanted */
-#define BTW_PAIRS_MS   40       /* and the longest wait for them once the link is known */
+#define BTW_PAIRS_MS   60       /* and the longest wait for them once the link is known */
+#define BTW_PACKETS    40       /* taken from the system in one look, at most */
+#define BTW_LAST_MS    100      /* the wait for the last read to end by itself */
 #define BTW_HOLD_MS    250      /* the main thread repeats values; silence means stop */
 #define BTW_PERIOD_MS  16       /* least time between two reports */
 #define BTW_REFRESH_MS 50       /* repeat of an unchanged value */
@@ -72,6 +88,7 @@
 #define BTW_LOOK_GAP_MS 3000
 #define BTW_TEST_MS    500      /* start-up vibration */
 #define BTW_TEST_LEVEL 200
+#define BTW_SETTLE_MS  2000     /* does the pad go on after the reads, and after the test? */
 #define BTW_GIVE_UP_MS 2000
 
 /* ---- pure parts, also run on the host ---- */
@@ -125,19 +142,21 @@ typedef struct {
     /* the pad's input interval, from its own report counter and clock */
     int timed;                  /* count and clock hold an earlier report */
     unsigned count, clock;
+    unsigned channel;           /* L2CAP channel its input came on, only for the log */
     unsigned pairs, interval_us;
 } BtwSeen;
 
 /* Input report 0x11 of the pad: a 6-bit counter that goes up with each report
- * and a 16-bit clock in units of 16/3 us. Reports may be missing here, since
- * the system reads the chip too: only two in a row are compared. */
+ * and a 16-bit clock in units of 16/3 us. The system reads the chip too, so
+ * most reports are missing here, and the counter tells how many. More than 63
+ * missing make the interval look longer, so the shortest one counts. */
 static void
 btw_time(BtwSeen *seen, const uint8_t *report)
 {
     unsigned count = report[9] >> 2, clock = (unsigned)report[12] | (unsigned)report[13] << 8;
-    unsigned units = (clock - seen->clock) & 0xFFFFu;
-    if (seen->timed && count == ((seen->count + 1u) & 0x3Fu) && units) {
-        unsigned us = units * 16u / 3u;
+    unsigned units = (clock - seen->clock) & 0xFFFFu, steps = (count - seen->count) & 0x3Fu;
+    if (seen->timed && steps && units) {
+        unsigned us = units * 16u / 3u / steps;
         if (!seen->pairs || us < seen->interval_us)
             seen->interval_us = us;
         seen->pairs++;
@@ -174,6 +193,7 @@ btw_look(BtwSeen *seen, const uint8_t *p, int n)
         if (seen->full >= 0 && seen->full != handle)
             seen->mixed = 1;
         seen->full = handle;
+        seen->channel = (unsigned)p[6] | (unsigned)p[7] << 8;
         if (n >= 8 + 79)
             btw_time(seen, p + 9);
     } else if (p[9] == 0x01) {
@@ -241,6 +261,28 @@ btw_pick_endpoints(const uint8_t *cfg, int len, uint8_t *ep_in, uint8_t *ep_out)
     }
 }
 
+/* The chips that may be used, with the endpoints for ACL data. On any other
+ * chip, or with other endpoints, nothing is read or written.
+ *  0e8d:3603  MediaTek. Reports by Raid-evel (13.42) and AnyPad (10.01).
+ *  1286:2059  Marvell/NXP IW620. Descriptor published in an AnyPad fork
+ *             (brunocdasilva79-dev); Linux sends ACL data to 0x01 as well.
+ * Known and left out: 0e8d:3605 (PS5 Pro). It takes ACL data on 0x0d of its
+ * second function, says the Linux patch for it, and nobody tried it here. */
+static const struct { uint16_t vendor, product; uint8_t ep_in, ep_out; } btw_chips[] = {
+    {0x0e8d, 0x3603, 0x82, 0x02},
+    {0x1286, 0x2059, 0x81, 0x01},
+};
+
+static int
+btw_known_chip(unsigned vendor, unsigned product, uint8_t ep_in, uint8_t ep_out)
+{
+    for (unsigned i = 0; i < sizeof btw_chips / sizeof btw_chips[0]; ++i)
+        if (btw_chips[i].vendor == vendor && btw_chips[i].product == product &&
+            btw_chips[i].ep_in == ep_in && btw_chips[i].ep_out == ep_out)
+            return 1;
+    return 0;
+}
+
 /* What the pad was last told. */
 typedef struct {
     uint8_t large, small;
@@ -292,9 +334,9 @@ btw_wrote(BtwMotors *m, uint8_t large, uint8_t small, long now)
 #include <dev/usb/usb.h>
 #include <dev/usb/usb_ioctl.h>
 
-#define BTW_READS   4                   /* ACL reads kept pending during a look */
-#define BTW_X_OUT   BTW_READS
-#define BTW_XFERS   (BTW_READS + 1)
+#define BTW_X_IN    0                   /* one ACL read at a time */
+#define BTW_X_OUT   1
+#define BTW_XFERS   2
 #define BTW_LINES   16u
 
 static struct {
@@ -313,7 +355,7 @@ static struct {
 
 /* Writer thread only. */
 static struct {
-    int fd, dead, n_reads, out_done, out_errors;
+    int fd, dead, out_done, out_errors;
     uint8_t ep_in, ep_out;
     struct usb_fs_endpoint ep[BTW_XFERS];
     void *bufp[BTW_XFERS];
@@ -382,15 +424,6 @@ btw_chip_start(int x, int length)
     return 1;
 }
 
-static void
-btw_chip_halt(int x)
-{
-    struct usb_fs_stop st;
-    memset(&st, 0, sizeof st);
-    st.ep_index = (uint8_t)x;
-    (void)ioctl(g_btw_chip.fd, USB_FS_STOP, &st);
-}
-
 /* Collects the transfers that finished. seen: look at what was read, or NULL
  * to drop it. Returns whether any had finished. */
 static int
@@ -431,26 +464,28 @@ btw_chip_reap(BtwSeen *seen)
     }
 }
 
+/* Waits up to ms until no transfer is pending. A chip that is gone has none. */
 static int
-btw_chip_reading(void)
+btw_chip_idle(int ms)
 {
-    for (int i = 0; i < BTW_READS; ++i)
-        if (g_btw_chip.busy[i])
-            return 1;
-    return 0;
+    long until = btw_now() + ms;
+    while (g_btw_chip.fd >= 0 && !g_btw_chip.dead && (g_btw_chip.busy[BTW_X_IN] || g_btw_chip.busy[BTW_X_OUT])) {
+        if (btw_chip_reap(NULL))
+            continue;
+        if (btw_now() >= until)
+            return 0;
+        usleep(1000);
+    }
+    return 1;
 }
 
+/* Only while no transfer is pending: this would cancel it. */
 static void
 btw_chip_close(void)
 {
     struct usb_fs_uninit un;
     if (g_btw_chip.fd < 0)
         return;
-    for (int i = 0; i < BTW_XFERS; ++i)
-        if (g_btw_chip.busy[i]) {
-            btw_chip_halt(i);
-            g_btw_chip.busy[i] = 0;
-        }
     memset(&un, 0, sizeof un);
     (void)ioctl(g_btw_chip.fd, USB_FS_UNINIT, &un);
     close(g_btw_chip.fd);
@@ -458,9 +493,10 @@ btw_chip_close(void)
 }
 
 /* Opens the chip beside the system's driver: the first node that has an HCI
- * function with a safe ACL OUT. Nothing is detached, no command is sent, no
- * credentials are changed and no read is started here. trail tells what each
- * node answered: an errno, "x" when it is another device. */
+ * function, if it is a chip that is known. Nothing is detached, no command is
+ * sent, no credentials are changed and no read is started here. trail tells
+ * what each node answered: an errno, "x" when it is another device, or the
+ * chip's id with the endpoints found and "?" when it is not known. */
 static int
 btw_chip_open(char *trail, size_t trail_size)
 {
@@ -475,7 +511,8 @@ btw_chip_open(char *trail, size_t trail_size)
     trail[0] = 0;
     for (unsigned k = 0; k < sizeof nodes / sizeof nodes[0]; ++k) {
         struct usb_gen_descriptor gd;
-        uint8_t cfg[512];
+        struct usb_device_descriptor dd;
+        uint8_t cfg[512], id[18] = {0};
         char path[24];
         int n = 0, error = 0;
         snprintf(path, sizeof path, "/dev/ugen%s", nodes[k]);
@@ -492,9 +529,19 @@ btw_chip_open(char *trail, size_t trail_size)
         } else {
             error = errno;
         }
+        g_btw_chip.ep_in = g_btw_chip.ep_out = 0;
         if (n && btw_pick_endpoints(cfg, n, &g_btw_chip.ep_in, &g_btw_chip.ep_out)) {
-            used += (size_t)snprintf(trail + used, trail_size - used, "%s=ok", nodes[k]);
-            g_btw_chip.fd = fd;
+            memset(&dd, 0, sizeof dd);
+            if (ioctl(fd, USB_GET_DEVICE_DESC, &dd) == 0)
+                memcpy(id, &dd, sizeof dd < sizeof id ? sizeof dd : sizeof id);
+            unsigned vendor = (unsigned)id[8] | (unsigned)id[9] << 8, product = (unsigned)id[10] | (unsigned)id[11] << 8;
+            int known = btw_known_chip(vendor, product, g_btw_chip.ep_in, g_btw_chip.ep_out);
+            used += (size_t)snprintf(trail + used, trail_size - used, "%s=%04x:%04x/%02x/%02x%s", nodes[k],
+                                     vendor, product, g_btw_chip.ep_in, g_btw_chip.ep_out, known ? "" : "?");
+            if (known)
+                g_btw_chip.fd = fd;
+            else
+                close(fd);
             break;
         }
         if (fd >= 0)
@@ -529,57 +576,51 @@ btw_chip_open(char *trail, size_t trail_size)
         btw_chip_close();
         return 0;
     }
-    for (int k = 0; k < BTW_XFERS; ++k) {       /* the OUT first, then the reads */
-        int i = k ? k - 1 : BTW_X_OUT;
+    for (int i = 0; i < BTW_XFERS; ++i) {
         memset(&op, 0, sizeof op);
         op.ep_index = (uint8_t)i;
         op.ep_no = i == BTW_X_OUT ? g_btw_chip.ep_out : g_btw_chip.ep_in;
         op.max_bufsize = BTW_ACL_MAX;
         op.max_frames = 1;
         if (ioctl(g_btw_chip.fd, USB_FS_OPEN, &op) != 0) {
-            if (!g_btw_chip.n_reads)
-                snprintf(trail + used, trail_size - used, " ep%02x=%d", op.ep_no, errno);
-            break;
+            snprintf(trail + used, trail_size - used, " ep%02x=%d", op.ep_no, errno);
+            btw_chip_close();
+            return 0;
         }
-        if (i < BTW_READS)
-            g_btw_chip.n_reads++;
-    }
-    if (!g_btw_chip.n_reads) {                  /* no OUT, or not one read */
-        btw_chip_close();
-        return 0;
     }
     return 1;
 }
 
-/* Reads the chip until input reports show the pad's link and its interval, or
- * ms go by. Afterwards no read is pending: every incoming packet is the system's
- * again. Returns 0 when the chip is gone or a read could not be stopped. */
+/* Reads the chip, one packet at a time, until input reports show the pad's link
+ * and its interval, or ms go by. The last read ends with the next packet of any
+ * device. When none comes it stays pending, and what it then brings is dropped.
+ * Returns 0 when the chip is gone. */
 static int
 btw_find_pad(int ms, BtwSeen *seen)
 {
     long until = btw_now() + ms;
     int found = 0;
+    (void)btw_chip_reap(NULL);                  /* an earlier read tells nothing about now */
     *seen = (BtwSeen){.full = -1, .minimal = -1};
-    while (!g_btw.quit && !g_btw_chip.dead && seen->pairs < BTW_PAIRS && btw_now() < until) {
-        for (int i = 0; i < g_btw_chip.n_reads; ++i)
-            if (!g_btw_chip.busy[i])
-                (void)btw_chip_start(i, BTW_ACL_MAX);
+    while (!g_btw.quit && !g_btw.silent && !g_btw_chip.dead) {
+        long now = btw_now();
+        int more = seen->pairs < BTW_PAIRS && seen->packets < BTW_PACKETS && now < until;
+        if (!g_btw_chip.busy[BTW_X_IN]) {
+            if (!more)
+                break;
+            (void)btw_chip_start(BTW_X_IN, BTW_ACL_MAX);
+        } else if (now >= until + BTW_LAST_MS) {
+            break;
+        }
         if (!btw_chip_reap(seen))
-            usleep(1000);
+            usleep(500);
         if (seen->full >= 0 && !found) {
             found = 1;
-            if (until > btw_now() + BTW_PAIRS_MS)
-                until = btw_now() + BTW_PAIRS_MS;
+            if (until > now + BTW_PAIRS_MS)
+                until = now + BTW_PAIRS_MS;
         }
     }
-    for (int i = 0; i < BTW_READS; ++i)
-        if (g_btw_chip.busy[i])
-            btw_chip_halt(i);
-    until = btw_now() + 200;
-    while (btw_chip_reading() && btw_now() < until)
-        if (!btw_chip_reap(seen))
-            usleep(1000);
-    return !g_btw_chip.dead && !btw_chip_reading();
+    return !g_btw_chip.dead;
 }
 
 /* Writes one report. Returns 1 when the transfer was started. */
@@ -608,8 +649,9 @@ btw_thread(void *unused)
     BtwSeen seen;
     uint32_t pad = 0, last = g_btw.value;
     int handle = -1, looks = 0, tested = 0;
+    enum { SERVING, AFTER_READS, TEST, AFTER_TEST } stage = SERVING;
     unsigned interval = BTW_INTERVAL;
-    long t_value = 0, t_look = 0, t_fail = 0, t_test = 0;
+    long t_value = 0, t_look = 0, t_fail = 0, t_stage = 0;
     unsigned long written = 0, failed = 0;
     char trail[96];
     (void)unused;
@@ -620,6 +662,14 @@ btw_thread(void *unused)
         uint32_t want = g_btw.pad, value = g_btw.value;
         uint8_t large = 0, small = 0;
 
+        if (stage != SERVING && (g_btw.silent || want != pad)) {
+            if (want != pad)
+                handle = -1;                    /* the old link may be gone: not a word to it */
+            btw_post("PoorDS4: DualShock 4 stopped answering, rumble is off",
+                     "writer stopped: the pad's input ended after %s written=%lu failed=%lu",
+                     stage == AFTER_READS ? "the chip was read" : "test reports", written, failed);
+            break;
+        }
         if (want != pad) {                      /* the pad left, or came back */
             /* A new number means that the old link may be gone: not a word to it. */
             if (handle >= 0 && !want && !g_btw.silent && (motors.large || motors.small))
@@ -628,26 +678,25 @@ btw_thread(void *unused)
             pad = want;
             handle = -1;
             looks = 0;
-            t_look = t_test = 0;
+            t_look = 0;
         }
         if (value != last) {
             last = value;
             t_value = now;
         }
 
-        if (pad && handle < 0 && looks < BTW_LOOKS && now >= t_look) {
+        if (pad && handle < 0 && looks < BTW_LOOKS && now >= t_look && !g_btw.silent) {
             if (g_btw_chip.fd < 0) {
                 if (!btw_chip_open(trail, sizeof trail)) {
                     btw_post("PoorDS4: DualShock 4 rumble is not available",
                              "writer stopped: Bluetooth chip not opened, nodes %s", trail);
                     break;
                 }
-                btw_post(NULL, "chip open nodes %s acl_in=0x%02x acl_out=0x%02x reads=%d",
-                         trail, g_btw_chip.ep_in, g_btw_chip.ep_out, g_btw_chip.n_reads);
+                btw_post(NULL, "chip open nodes %s", trail);
             }
             looks++;
             if (!btw_find_pad(BTW_LOOK_MS, &seen)) {
-                btw_post(lost, "writer stopped: chip reads failed dead=%d", g_btw_chip.dead);
+                btw_post(lost, "writer stopped: the chip is gone");
                 break;
             }
             now = btw_now();
@@ -659,13 +708,14 @@ btw_thread(void *unused)
             btw_post(handle < 0 && looks == BTW_LOOKS && !tested ?
                      "PoorDS4: DualShock 4 not found for rumble" : NULL,
                      "look=%d link=0x%03x full=%d minimal=%d mixed=%d packets=%u other=%u id=0x%02x "
-                     "interval_us=%u pairs=%u interval_sent=%u",
+                     "channel=0x%x interval_us=%u pairs=%u interval_sent=%u pending=%d",
                      looks, (unsigned)handle & 0xFFFFu, seen.full, seen.minimal, seen.mixed,
-                     seen.packets, seen.other, seen.other_id,
-                     seen.interval_us, seen.pairs, interval);
-            if (handle >= 0 && !tested)
-                t_test = now + BTW_TEST_MS;
-            else if (handle >= 0)
+                     seen.packets, seen.other, seen.other_id, seen.channel,
+                     seen.interval_us, seen.pairs, interval, g_btw_chip.busy[BTW_X_IN]);
+            if (handle >= 0 && !tested) {
+                stage = AFTER_READS;
+                t_stage = now + BTW_SETTLE_MS;
+            } else if (handle >= 0)
                 motors.zeros = BTW_ZEROS;       /* whatever it was doing before */
         }
         if (handle < 0)
@@ -675,26 +725,37 @@ btw_thread(void *unused)
             continue;
         }
 
-        if (t_test) {
-            /* Once per run: the user feels that the writer works, whatever
-             * the game does, and the chip shows that it takes the reports. */
-            if (now < t_test) {
+        /* Once per run: the pad goes on after the reads, it is given a vibration
+         * to feel, and it goes on after that. */
+        if (stage == AFTER_READS && now >= t_stage) {
+            btw_post(NULL, "the pad goes on after the reads; test vibration");
+            stage = TEST;
+            t_stage = now + BTW_TEST_MS;
+        }
+        if (stage == TEST) {
+            if (now < t_stage) {
                 large = small = BTW_TEST_LEVEL;
-            } else if (!motors.wrote) {         /* silent all the while */
-                t_test = now + BTW_TEST_MS;
             } else if (!motors.large && !motors.small && !motors.zeros) {
                 (void)btw_chip_reap(NULL);
-                t_test = 0;
-                tested = 1;
                 if (!g_btw_chip.out_done) {
                     btw_post("PoorDS4: DualShock 4 rumble is not available",
                              "writer stopped: the chip took no report written=%lu failed=%lu", written, failed);
                     break;
                 }
-                btw_post("PoorDS4: DualShock 4 rumble ready",
-                         "writer ready link=0x%03x test_reports=%lu failed=%lu",
+                stage = AFTER_TEST;
+                t_stage = now + BTW_SETTLE_MS;
+            }
+        } else if (stage == AFTER_TEST) {
+            if (now >= t_stage) {
+                stage = SERVING;
+                tested = 1;
+                /* The chip took the reports. Only the user knows whether the pad moved. */
+                btw_post("PoorDS4: rumble test sent. Did the DualShock 4 vibrate?",
+                         "writer test done, the pad goes on link=0x%03x test_reports=%lu failed=%lu",
                          (unsigned)handle, written, failed);
             }
+        } else if (stage == AFTER_READS) {
+            /* nothing is written yet */
         } else if (now - t_value < BTW_HOLD_MS) {
             large = (uint8_t)(value >> 8);
             small = (uint8_t)value;
@@ -722,18 +783,21 @@ btw_thread(void *unused)
             break;
         }
     }
-    /* Never leave a motor turning, and let the last report out before the
-     * close cancels what is pending. */
-    if (g_btw_chip.fd >= 0 && !g_btw_chip.dead && handle >= 0) {
-        if (!g_btw.silent && (motors.large || motors.small))
-            for (int i = 0; i < 2; ++i)
-                (void)btw_write(handle, interval, 0, 0);
-        for (int i = 0; i < 100 && g_btw_chip.busy[BTW_X_OUT]; ++i)
-            if (!btw_chip_reap(NULL))
-                usleep(1000);
-    }
-    btw_chip_close();
-    btw_post(NULL, "writer closed written=%lu failed=%lu", written, failed);
+    /* Never leave a motor turning. */
+    if (g_btw_chip.fd >= 0 && !g_btw_chip.dead && handle >= 0 && !g_btw.silent && (motors.large || motors.small))
+        for (int i = 0; i < 2; ++i)
+            (void)btw_write(handle, interval, 0, 0);
+    /* The close would cancel what is pending, so it waits for that, until
+     * PoorDS4 ends if it must. Then only the end of the process is left. */
+    int idle = btw_chip_idle(200);
+    if (!idle)
+        btw_post(NULL, "chip kept open: pending read=%d report=%d",
+                 g_btw_chip.busy[BTW_X_IN], g_btw_chip.busy[BTW_X_OUT]);
+    while (!idle && !g_btw.quit)
+        idle = btw_chip_idle(50);
+    if (idle || btw_chip_idle(800))
+        btw_chip_close();
+    btw_post(NULL, "writer closed=%d written=%lu failed=%lu", g_btw_chip.fd < 0, written, failed);
     g_btw.done = 1;
     return NULL;
 }
