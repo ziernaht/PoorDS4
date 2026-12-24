@@ -344,6 +344,7 @@ ds4_rumble_listen(Ds4Rumble *r, uint64_t now)
         r->next_check = 0;
         ds4_bt_writer_pad(0);   /* and stays silent until then */
     }
+    ds4_bt_writer_input(r->session_on && r->inputs >= 2, r->input_at == now);
     if (before != r->silent) {
         if (r->pad)
             ds4_bt_writer_silent(r->silent);

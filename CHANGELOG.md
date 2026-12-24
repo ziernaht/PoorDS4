@@ -16,10 +16,15 @@
   instead of assuming one. In the fourth test the DS4 vibrated, in the start-up
   test and in a game. Its input ended when a USB headset was plugged in, the game
   kept the last input for 17 seconds, and the DS4 did not connect again after a
-  DualSense had been used. Now writing pauses when a USB device appears or goes,
-  the game gets a pad with nothing pressed when the DS4 falls silent, a
-  DualSense is no longer taken for the DS4, and the light bar is left alone.
-  These changes are not tested on a console yet.
+  DualSense had been used. Since then the game gets a pad with nothing pressed
+  when the DS4 falls silent, a DualSense is no longer taken for the DS4, and the
+  light bar is left alone. In the fifth test the DS4 went on working with a
+  headset and connected again after a DualSense, but it did not vibrate any more
+  after that: the commands went to a channel that follows the console's count of
+  connections, not the pad's. Now the channel that the pad has confirmed is kept,
+  its answers are also seen while its microphone is on, and the microphone's
+  setting is read before a command. These changes are not tested on a console
+  yet.
 - Experimental, off by default: turn a game's DualSense haptic audio into the
   DS4's two motor speeds. Enabled by `/data/poords4/ds4-haptics` in addition to
   the file above. See [usage](docs/USAGE.md#experimental-haptics). Not yet

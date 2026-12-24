@@ -120,12 +120,13 @@ Known limits and risks:
   found and fixed the same failure that way. This version no longer cancels
   anything, and looks for the channel on which the pad takes its commands. On
   the same console the DS4 has vibrated since, in the test and in a game.
-- In that session the DS4's input ended when a USB headset was plugged in during
-  a game, and it did not connect again. The cause is not known. As a precaution
-  the motors stop and nothing is written for two seconds when a USB device
-  appears or goes, and the pad is looked at again after that. This is not tested on
-  a console yet. If it happens to you, plug the headset in before the DS4
-  connects.
+- A headset that is plugged in makes the console turn the DS4's microphone on, and
+  each command from PoorDS4 carries that setting as well. Twice the DS4's input
+  ended after commands with the old setting, until it connected again. So the
+  setting is read from the pad before a command, at most about ten times a second.
+  In one test with an earlier version of this the DS4 went on working with a
+  headset. A headset plugged in during a vibration can still meet a few commands
+  with the old setting. If the DS4 stops then, connect it again.
 - PS5s have different Bluetooth chips. Only `0e8d:3603` (MediaTek) and
   `1286:2059` (Marvell/NXP) are used. On any other, such as `0e8d:3605` in the
   PS5 Pro, rumble stays off.
@@ -136,13 +137,13 @@ Known limits and risks:
   DS4 is connected. It stays with that pad when others join.
 - A DS4 whose microphone is on sends its input in a longer report, `0x12` to
   `0x19` instead of `0x11`. It is recognized too, and its microphone is left on.
-  This is looked at when the pad connects, when a USB device appears or goes,
-  and before a vibration that follows three seconds without one. If it changes
-  at another moment, the next vibration can turn the microphone off or on.
+  When the microphone goes off during a vibration, a command can turn it on again.
 - Nothing is written while the pad sends no input, for example out of range. The
   game then gets a pad with nothing pressed, instead of the last input for as
   long as the system repeats it.
-- When a player goes on with a DualSense, rumble waits until the DS4 is back.
+- When a player goes on with a DualSense, rumble waits until the DS4 is back. A
+  short vibration a few seconds after it has connected shows that rumble works
+  again.
 - Do not connect the DS4 to the console with a cable while this is on. It then
   sends nothing over Bluetooth, and the writer's read would take the first packet
   when it returns to wireless.
@@ -157,18 +158,18 @@ Known limits and risks:
 | `chip open nodes 0.2=1286:2059/81/01` | The chip, and its endpoints for data from and to the pads. |
 | `writer stopped: Bluetooth chip not opened, nodes ...` | No usable chip. The numbers are the errors of each device; `x` is another kind of device, and a `?` after a chip means that it is not one of the two known ones. |
 | `look=1 link=0x...` | The pad's link was found. `link=0xffff` means it was not. `pending=1` means that a read is left to end by itself. |
-| `interval_us=N ... interval_sent=N` | How often the pad sends input, in microseconds, and the value sent back to it in milliseconds so that this stays as it is. `pairs=0` means it could not be measured; then 8 is sent. |
-| `id=0x11 length=79 holds=c000 mode_sent=0x20` | The last input report seen: its number, its length, and two bytes that tell what it holds. `id=0x13 length=207 holds=c080` is one with sound from the microphone; then `mode_sent=0xa1` keeps the microphone on. |
+| `interval_us=N ... interval_sent=N` | How often the pad sends input, in microseconds, and the value sent back to it in milliseconds so that this stays as it is. `pairs=0` means it could not be measured; then 8 is sent. With the microphone on, `0` is sent, which changes nothing. |
+| `id=0x11 length=79 holds=c000 mode_sent=0x20` | The last input report seen: its number, its length, and two bytes that tell what it holds. `id=0x13 length=207 holds=c380` is one with sound from the microphone, and so is any with `80` or more in the second byte; then `mode_sent=0xa1` keeps the microphone on. |
 | `the pad goes on after the reads` | The pad still sent input two seconds after the chip was read. The search for its control channel follows. |
 | `control=0x41 answer=0 answer_ps4=-1` | The channel on which the pad confirmed commands, `0x0` if none. The answers are to the short report and, only when that was refused, to one with every setting as a PS4 sends it: `0` means accepted, `-1` none. |
 | `answers=N from=0x... echo=1 rejects=0` | How many answers were read, and the console's channel they came on. `echo=1` means that the pad answered a plain Bluetooth echo, so what is written does reach it. |
-| `serving=0x41/0x0 mode=0x.. flags=0x..` | How a game's values are sent. The second channel is used only when the pad did not accept anything on the first. |
+| `serving=0x41/0x0 mode=0x.. flags=0x..` | How a game's values are sent. The second channel is used only when the pad did not accept anything on the first. When it confirms nothing, the channel that it confirmed before is used. |
 | `the pad goes on after that; test vibration, groups=N` | It still did a second after the search. The test follows. |
 | `writer test done, the pad goes on` | It also did two seconds after the test reports. |
 | `writer stopped: the pad's input ended after ...` | `the chip was read`, `the search for its control channel` or `test reports`: the step after which the pad stopped. |
 | `pad input stopped` / `back` | The pad sent nothing for 0.2 seconds, so writing paused. |
 | `silent pad: written=N last=Nms ago value=L/S` | What had been written by then: how many reports, how long ago the last one was, and its values. |
-| `USB devices changed ...` | Something was plugged in or out. Nothing is written for two seconds, and the pad is looked at again. |
+| `audio mode changed from 0x20 to 0xa1` | The console turned the pad's microphone on, for example for a headset, and the commands follow. `0xa1` to `0x20`: off again. |
 | `session vibrations=N strongest=L/S route_failed=0 slowest_us=N` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. `route_failed=1` means that the console refused its own vibration call, which ends this part of rumble for that session. Haptics do not depend on it. `slowest_us` is the longest time that this work held up the input loop, in microseconds. |
 | `chip kept open: pending read=N report=N` | A transfer has not ended. The chip is closed when it does, because closing would cancel it. |
 | `writer closed=1 written=N failed=N` | The chip is closed again. `closed=0`: PoorDS4 ended while a transfer was pending. |

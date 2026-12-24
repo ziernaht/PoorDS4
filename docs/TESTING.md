@@ -33,10 +33,13 @@ transfers. It covers the following behavior.
   first report. The longer input reports of a DS4 with its microphone on, and
   that the microphone stays on. The search for the pad's control channel: other
   channel numbers, a pad that refuses a report, answers nothing or falls silent
-  meanwhile, and the start-up test. A DualSense that takes the DS4's place, a USB
-  device that appears, and an audio mode that the console changes. Every case
-  fails if the light bar is set, if a transfer is cancelled, or if the chip is
-  closed while one is pending. The model does not show how a real chip or the
+  meanwhile, and the start-up test. A DualSense that takes the DS4's place, and a
+  microphone that the console turns on or off at rest, in a vibration, after a
+  connection or during the search. The seventh console test is replayed with the
+  numbers of its log. The system's own reads get their share of the packets.
+  Every case fails if a report turns the microphone off more than a moment after
+  the console turned it on, if the light bar is set, if a transfer is cancelled,
+  or if the chip is closed while one is pending. The model does not show how a real chip or the
   system's driver reacts.
 - Optional haptics against a modeled game whose blocks end at a page that cannot
   be read: arguments passed on, block lengths of 256 to 2048 frames, games that
