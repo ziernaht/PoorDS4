@@ -30,7 +30,8 @@ transfers. It covers the following behavior.
   detection, two pads, reconnects, pads that drop off, a stuck reader, stuck,
   missing or unknown hardware, motors stopped on menus, session end and
   shutdown, the pad's own input interval kept, short pulses, and the time to the
-  first report. Every case fails if a transfer is cancelled, or if the chip is
+  first report. The longer input reports of a DS4 with its microphone on, and
+  that the microphone stays on. Every case fails if a transfer is cancelled, or if the chip is
   closed while one is pending. The model does not show how a real chip or the
   system's driver reacts.
 - Optional haptics against a modeled game whose blocks end at a page that cannot

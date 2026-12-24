@@ -64,7 +64,7 @@ static int shown(const char *t){int n=0;for(int i=0;i<n_screens;i++)n+=!!strstr(
 typedef struct {long at;unsigned handle;uint8_t large,small,flags,control;int ended;} Report;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static struct {
-    int opens,closes,inits,uninits,open_error,gone,stuck,refuse,reads_started,cancels,no_id;
+    int opens,closes,inits,uninits,open_error,gone,stuck,refuse,reads_started,cancels,no_id,wrong_mode;
     int pending[2];
     unsigned vendor,product;
     unsigned link;uint8_t input_id;unsigned other_link,old_link;
@@ -91,15 +91,20 @@ static int fake_open(const char *path,int flags,...){
     pthread_mutex_unlock(&lock);return fd;
 }
 static int fake_close(int fd){(void)fd;pthread_mutex_lock(&lock);chip.closes++;if(!chip.gone)chip.cancels+=chip.pending[0]+chip.pending[1];pthread_mutex_unlock(&lock);return 0;}
-static int input_length=79;                       /* HID header and report */
+static int input_length;                          /* HID header and report; 0: as the pad sends it */
+static const int pad_length[]={79,143,207,271,335,399,463,527,548};      /* 0x11 to 0x19 */
+static int sound_between;                         /* every second report holds sound and no buttons */
 /* The pad's counter and clock: one report every input_every us, and the
  * system takes input_taken of them between two that the writer gets. */
 static unsigned input_every=4000,input_taken,input_count=60,input_clock=65000*16/3;
 static int input(uint8_t *p,unsigned handle,uint8_t id){
-    int n=input_length;
-    uint8_t head[]={(uint8_t)handle,(uint8_t)(0x20u|handle>>8),(uint8_t)(n+4),0,(uint8_t)n,0,0x41,0,0xA1,id};
-    memset(p,0,(size_t)n+8);memcpy(p,head,sizeof head);
-    if(id==0x11 && n>=14){
+    static int turn;int full=id>=0x11 && id<=0x19,n=input_length?input_length:full?pad_length[id-0x11]:79;
+    uint8_t head[]={(uint8_t)handle,(uint8_t)(0x20u|handle>>8),(uint8_t)(n+4),(uint8_t)((n+4)>>8),(uint8_t)n,(uint8_t)(n>>8),0x41,0,0xA1,id,0xC0,id>0x11 && full?0x80:0};
+    memset(p,0,(size_t)n+8);memcpy(p,head,(size_t)n+8<sizeof head?(size_t)n+8:sizeof head);
+    if(full && sound_between && (turn^=1)){
+        p[10]=0x40;for(int i=12;i<n+8;i++)p[i]=(uint8_t)(i*37+turn+input_count);
+        input_clock+=input_every;
+    } else if(full && n>=14){
         input_count+=1+input_taken;input_clock+=input_every*(1+input_taken);
         unsigned clock=(unsigned)((uint64_t)input_clock*3/16);
         p[18]=(uint8_t)(input_count<<2|3);p[21]=(uint8_t)clock;p[22]=(uint8_t)(clock>>8);
@@ -126,6 +131,7 @@ static int fake_request(unsigned long request,void *arg){
         if(x==0)chip.reads_started++;
         else if(chip.reports<2000){
             const uint8_t *p=*chip.ep[x].ppBuffer;
+            if(p[11]!=(chip.input_id==0x11?0x20:0xA1))chip.wrong_mode++;
             if(p[8]!=0x52 || p[9]!=0x11 || *chip.ep[x].pLength!=87)chip.command_writes++;
             memcpy(chip.raw,p,87);chip.raw_size=(int)*chip.ep[x].pLength;
             chip.report[chip.reports++]=(Report){now_ms(),(p[0]|p[1]<<8)&0xfffu,p[16],p[15],p[12],p[10],0};
@@ -275,9 +281,10 @@ static void dump(void){
 }
 #define DONE "Did the DualShock 4 vibrate"
 /* Reads, a pause, the start-up vibration that is felt once, and a pause. */
+static uint8_t pad_id=0x11;
 static int ready(unsigned link){
-    set_link(link,0x11,0);connect_pad(0,1);ds4_rumble_start();run_for(1500);
-    CHECK(chip.opens==1 && !count() && !reading() && chip.reads_started>=2 && chip.reads_started<=5);
+    set_link(link,pad_id,0);connect_pad(0,1);ds4_rumble_start();run_for(1500);
+    CHECK(chip.opens==1 && !count() && !reading() && chip.reads_started>=2 && chip.reads_started<=(sound_between?9:5));
     run_for(1800);CHECK(count()>=10 && !shown(DONE));run_for(1900);
     CHECK(chip.out_ep==(chip.vendor==0x1286?0x01:0x02) && !chip.command_writes);
     CHECK(shown(DONE)==1 && !reading() && logged("the pad goes on after the reads"));
@@ -285,7 +292,7 @@ static int ready(unsigned link){
     CHECK(count()>=10 && count()<=16 && !last().large && !last().small);
     for(int i=0;i<3;i++)CHECK(!chip.report[chip.reports-1-i].large);
     /* The pad goes on sending input as often as before. */
-    unsigned every=input_every>62500?8:input_every<1000?1:(input_every+500)/1000;
+    unsigned us=input_every*(sound_between?2:1),every=us>62500?8:us<1000?1:(us+500)/1000;
     for(int i=0,n=copy_reports();i<n;i++)CHECK(seen[i].control==(0xC0|every));
     return 0;
 }
@@ -362,6 +369,45 @@ static int interval_16(void){input_every=16000;CHECK(!ready(0x045));CHECK(logged
 static int interval_gaps(void){input_taken=2;CHECK(!ready(0x045));CHECK(logged("pairs=3 interval_sent=4"));ds4_rumble_stop();return 0;}
 /* A pad that hardly sends must not be told to stop altogether (63). */
 static int interval_long(void){input_every=63000;CHECK(!ready(0x045));CHECK(logged("interval_sent=8"));ds4_rumble_stop();return 0;}
+
+/* Every input report of a DualShock 4 by its id and length, and nothing else. */
+static int lengths(void){
+    static uint8_t p[700];
+    for(int id=0;id<256;id++)for(int off=-1;off<=1;off++){
+        int full=id>=0x11 && id<=0x19;
+        input_length=(full?pad_length[id-0x11]:79)+off;input(p,0x045,(uint8_t)id);
+        BtwSeen at={.full=-1,.minimal=-1};btw_look(&at,p,input_length+8);
+        CHECK(btw_link(&at)==(full && !off?0x045:-1) && at.microphone==(full && !off && id>0x11));
+        CHECK(at.id==id && (int)at.length==input_length && (int)at.other==(id!=1 && !(full && !off)));
+    }
+    for(int id=0x12;id<0x20;id++){                    /* the lengths do not go on after 0x19 */
+        input_length=id<0x1A?0:79+64*(id<0x1B?id-0x11:0);input(p,0x045,(uint8_t)id);
+        BtwSeen at={.full=-1,.minimal=-1};btw_look(&at,p,(id<0x1A?pad_length[id-0x11]:input_length)+8);
+        CHECK(btw_link(&at)==(id<0x1A?0x045:-1));
+    }
+    input_length=0;input(p,0x045,0x13);
+    for(int n=0;n<215;n++){BtwSeen at={.full=-1,.minimal=-1};btw_look(&at,p,n);CHECK(at.timed==(n>=87));}
+    return 0;
+}
+/* The console of the second test: the pad sends 0x13, with sound from its
+ * microphone behind the buttons. It is found, and its microphone stays on. */
+static int microphone(void){
+    chip.descriptor=marvell;chip.descriptor_size=sizeof marvell;chip.vendor=0x1286;chip.product=0x2059;
+    pad_id=0x13;input_every=8900;CHECK(!ready(0x001));
+    CHECK(logged("other=0 id=0x13 length=207 holds=c080") && logged("interval_us=8896") && logged("interval_sent=9 mode_sent=0xa1"));
+    game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90 && last().small==30);
+    vibrate(0,0,0);run_for(300);CHECK(!last().large);
+    /* It comes back without one: the mode follows. */
+    connect_pad(0,0);set_link(0,0x11,0);run_for(300);
+    set_link(0x002,0x11,0);connect_pad(0,1);run_for(700);vibrate(0,80,0);run_for(150);
+    CHECK(last().large==80 && last().handle==2 && logged("mode_sent=0x20"));
+    ds4_rumble_stop();return 0;
+}
+/* Sound alone in between must not be taken for the counter and the clock. */
+static int sound_apart(void){
+    pad_id=0x13;sound_between=1;input_every=4000;CHECK(!ready(0x045));
+    CHECK(logged("pairs=3 interval_sent=8 mode_sent=0xa1") && logged("interval_us=8000"));ds4_rumble_stop();return 0;
+}
 
 static int normal(void){
     CHECK(!ready(0x045));
@@ -661,7 +707,7 @@ static int denied(void){
 }
 int main(int argc,char **argv){
     static const struct {const char *name;int (*run)(void);} all[]={{"normal",normal},{"off",off},{"two",two},{"mixed",mixed},
-        {"quick",quick},{"pulses",pulses},{"unreadable",unreadable},{"haptics",haptics},{"haptics_off",haptics_off},{"units",units},{"interval_1",interval_1},{"interval_16",interval_16},{"interval_gaps",interval_gaps},{"interval_long",interval_long},
+        {"quick",quick},{"pulses",pulses},{"unreadable",unreadable},{"haptics",haptics},{"haptics_off",haptics_off},{"units",units},{"lengths",lengths},{"microphone",microphone},{"sound_apart",sound_apart},{"interval_1",interval_1},{"interval_16",interval_16},{"interval_gaps",interval_gaps},{"interval_long",interval_long},
         {"other_pad",other_pad},{"minimal",minimal},{"wrong_size",wrong_size},{"dropped",dropped},{"reader_hangs",reader_hangs},{"no_time",no_time},{"silent",silent},{"silent_end",silent_end},{"silent_look",silent_look},
         {"dies_after_reads",dies_after_reads},{"dies_after_test",dies_after_test},{"leaves_in_test",leaves_in_test},{"marvell_chip",marvell_chip},{"unknown_chip",unknown_chip},
         {"unknown_layout",unknown_layout},{"unknown_id",unknown_id},{"stuck",stuck},{"stuck_for_a_while",stuck_for_a_while},{"refused",refused},{"gone",gone},{"no_acl",no_acl},{"denied",denied}};
@@ -669,7 +715,7 @@ int main(int argc,char **argv){
     for(unsigned i=0;argc>1 && i<sizeof all/sizeof all[0];i++)
         if(!strcmp(all[i].name,argv[1])){
             scenario=argv[1];if(all[i].run())return 1;
-            CHECK(!chip.cancels);return 0;
+            CHECK(!chip.cancels && !chip.wrong_mode);return 0;
         }
     for(unsigned i=0;i<sizeof all/sizeof all[0];i++)puts(all[i].name);
     return argc>1;

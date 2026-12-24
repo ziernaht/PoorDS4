@@ -102,14 +102,17 @@ Known limits and risks:
 
 - It opens the console's Bluetooth chip beside the system's driver. This can
   stop every controller, DualSense included, until the console is restarted.
-  It happened on the first console test of this version (13.60, a DS4 with the
-  id `054c:05c4`): no vibration, and no controller connected any more. The
+  It happened on the first console test of this version (13.60, chip
+  `1286:2059`, a DS4 with the id `054c:05c4`): no vibration, and no controller
+  connected any more. The
   branch it is based on reported three such cases, and one shutdown after rest
   mode. Save your game first and avoid rest mode while it is on.
 - The likely cause is that the writer cancelled reads that were still pending
   in the chip. [BossQuickDock](https://github.com/ramalhoboss/BossQuickDock)
   found and fixed the same failure that way. This version no longer cancels
-  anything, which has not been tested on a console yet.
+  anything. On the same console it read the chip three times and the DS4 went on
+  working. It did not find the pad, so no vibration was written: that part is
+  still untested there.
 - PS5s have different Bluetooth chips. Only `0e8d:3603` (MediaTek) and
   `1286:2059` (Marvell/NXP) are used. On any other, such as `0e8d:3605` in the
   PS5 Pro, rumble stays off.
@@ -117,6 +120,11 @@ Known limits and risks:
   `0e8d:3603`, with a CUH-ZCT2 class DS4 (`054c:09cc`).
 - The pad is recognized by its input, so rumble starts only while exactly one
   DS4 is connected. It stays with that pad when others join.
+- A DS4 whose microphone is on sends its input in a longer report, `0x12` to
+  `0x19` instead of `0x11`. It is recognized too, and its microphone is left on.
+  This is looked at once per connection: plug a headset in, or out, before the
+  DS4 connects. Otherwise the first vibration can turn the microphone off or on, or
+  leave the pad at the slower input rate that goes with it.
 - Nothing is written while the pad sends no input, for example out of range.
 - Third-party pads that never send the full input report are not supported.
 - The light bar turns dim blue once the pad has rumbled.
@@ -130,6 +138,7 @@ Known limits and risks:
 | `writer stopped: Bluetooth chip not opened, nodes ...` | No usable chip. The numbers are the errors of each device; `x` is another kind of device, and a `?` after a chip means that it is not one of the two known ones. |
 | `look=1 link=0x...` | The pad's link was found. `link=0xffff` means it was not. `pending=1` means that a read is left to end by itself. |
 | `interval_us=N ... interval_sent=N` | How often the pad sends input, in microseconds, and the value sent back to it in milliseconds so that this stays as it is. `pairs=0` means it could not be measured; then 8 is sent. |
+| `id=0x11 length=79 holds=c000 mode_sent=0x20` | The last input report seen: its number, its length, and two bytes that tell what it holds. `id=0x13 length=207 holds=c080` is one with sound from the microphone; then `mode_sent=0xa1` keeps the microphone on. |
 | `the pad goes on after the reads; test vibration` | The pad still sent input two seconds after the chip was read. The test reports follow. |
 | `writer test done, the pad goes on` | It also did two seconds after the test reports. |
 | `writer stopped: the pad's input ended after ...` | `the chip was read` or `test reports`: the step after which the pad stopped. |

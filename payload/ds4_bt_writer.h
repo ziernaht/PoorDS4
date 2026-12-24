@@ -31,7 +31,8 @@
  * system's Bluetooth stuck until a restart. So USB_FS_STOP is not used, and the
  * chip is not closed while something is pending, since that cancels it too. A
  * read that is no longer wanted ends with the next packet and is not repeated.
- * That this was the cause on that console is likely, not proven.
+ * That this was the cause on that console is likely, not proven. With this
+ * version the same console and pad were read three times and went on working.
  *
  * Different here, to touch the chip as little as possible:
  *  - Nothing is opened until exactly one DualShock 4 is connected.
@@ -48,6 +49,11 @@
  *    (Linux, hid-playstation.c). A fixed 0xC8 sets 8 ms, 125 samples a
  *    second. Here the interval is measured before the first report and sent
  *    back unchanged. 8 is used only when it could not be measured.
+ *  - The pad keeps its audio mode. With the microphone on it sends its input in
+ *    a longer report together with the sound: 0x13 on the console above. The
+ *    third byte of the output report sets that mode, so then 0xA1 goes back
+ *    (as in hbashton's DS4Windows fork) and not 0x20, which has the
+ *    microphone off. No code was taken.
  *  - Nothing is written while the pad sends no input. Packets for a link that
  *    dropped would pile up in the chip, which all controllers share. The
  *    system cannot count these packets, so it cannot hold them back.
@@ -71,6 +77,8 @@
 #define BTW_ACL_MAX    1100
 #define BTW_FLAGS      0x03u    /* motors and light bar */
 #define BTW_BLUE       0x40u    /* the light bar colour that goes with them */
+#define BTW_QUIET      0x20u    /* the pad's audio mode: none */
+#define BTW_MICROPHONE 0xA1u    /* and with sound from its microphone */
 #define BTW_POLL_US    8000
 #define BTW_SERVE_US   2000     /* with a pad to serve: a new value goes out sooner */
 #define BTW_STEP       12       /* smaller changes wait for the next repeat */
@@ -106,9 +114,9 @@ btw_crc(uint32_t crc, const uint8_t *p, int n)
 }
 
 /* The whole ACL packet for one output report 0x11. interval: how often the
- * pad sends input, 1 to 62 ms. */
+ * pad sends input, 1 to 62 ms. mode: its audio mode. */
 static void
-btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, unsigned interval, uint8_t large, uint8_t small)
+btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, unsigned interval, uint8_t mode, uint8_t large, uint8_t small)
 {
     static const uint8_t seed = 0xA2;
     uint8_t *rep = pkt + 9;
@@ -121,7 +129,7 @@ btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, unsigned interval, uint8_
     pkt[8] = 0x52;                              /* HID SET_REPORT, output */
     rep[0] = 0x11;
     rep[1] = (uint8_t)(0xC0u | (interval & 0x3Fu));
-    rep[2] = 0x20;
+    rep[2] = mode;
     rep[3] = BTW_FLAGS;
     rep[4] = 0x04;
     rep[6] = small;                             /* on the right */
@@ -134,11 +142,15 @@ btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, unsigned interval, uint8_
 
 /* What one look at the chip's incoming packets showed. */
 typedef struct {
-    int full;                   /* the link that sent input report 0x11, or -1 */
+    int full;                   /* the link that sent a full input report, or -1 */
     int mixed;                  /* more than one link did */
     int minimal;                /* a link that sent report 0x01, only for the log */
-    unsigned packets, other;    /* ACL packets, and HID input with another id */
-    uint8_t other_id;
+    int microphone;             /* it was one of the longer reports, for sound */
+    unsigned packets, other;    /* ACL packets, and HID input of another kind */
+    /* the last HID input, only for the log: id, length with the HID header, the
+     * two bytes that tell what the report holds */
+    uint8_t id, holds[2];
+    unsigned length;
     /* the pad's input interval, from its own report counter and clock */
     int timed;                  /* count and clock hold an earlier report */
     unsigned count, clock;
@@ -146,7 +158,17 @@ typedef struct {
     unsigned pairs, interval_us;
 } BtwSeen;
 
-/* Input report 0x11 of the pad: a 6-bit counter that goes up with each report
+/* Length of a DualShock 4's full input report with the HID header, or 0. Report
+ * 0x11 holds buttons and sticks, the longer ones have room for sound as well. */
+static unsigned
+btw_full_length(uint8_t id)
+{
+    if (id < 0x11 || id > 0x19)
+        return 0;
+    return id == 0x19 ? 548u : 79u + 64u * (id - 0x11u);
+}
+
+/* The pad's full input report, whatever its length: a 6-bit counter that goes up with each report
  * and a 16-bit clock in units of 16/3 us. The system reads the chip too, so
  * most reports are missing here, and the counter tells how many. More than 63
  * missing make the interval look longer, so the shortest one counts. */
@@ -176,8 +198,9 @@ btw_interval(const BtwSeen *seen)
     return ms > 62u ? 0 : ms;
 }
 
-/* One ACL packet. A DualShock 4 sends report 0x11, 78 bytes long. A DualSense
- * sends 0x31. Report 0x01 may come from any device: never written to. */
+/* One ACL packet. A DualShock 4 sends report 0x11, 78 bytes long, or one up to
+ * 0x19 while its microphone is on. A DualSense sends 0x31. Report 0x01 may come
+ * from any device: never written to. */
 static void
 btw_look(BtwSeen *seen, const uint8_t *p, int n)
 {
@@ -189,18 +212,23 @@ btw_look(BtwSeen *seen, const uint8_t *p, int n)
         return;
     int handle = (int)(head & 0x0FFFu);
     unsigned length = (unsigned)p[4] | (unsigned)p[5] << 8;     /* HID header and report */
-    if (p[9] == 0x11 && length == 79) {
+    seen->id = p[9];
+    seen->length = length;
+    seen->holds[0] = n > 10 ? p[10] : 0;
+    seen->holds[1] = n > 11 ? p[11] : 0;
+    if (length && length == btw_full_length(p[9])) {
         if (seen->full >= 0 && seen->full != handle)
             seen->mixed = 1;
         seen->full = handle;
         seen->channel = (unsigned)p[6] | (unsigned)p[7] << 8;
-        if (n >= 8 + 79)
+        if (p[9] != 0x11)
+            seen->microphone = 1;
+        if (n >= 8 + 79 && (seen->holds[0] & 0x80u))    /* not when it holds sound alone */
             btw_time(seen, p + 9);
     } else if (p[9] == 0x01) {
         seen->minimal = handle;
     } else {
         seen->other++;
-        seen->other_id = p[9];
     }
 }
 
@@ -348,7 +376,7 @@ static struct {
     /* writer -> main thread */
     _Atomic int done;
     _Atomic unsigned line_in, line_out;
-    struct { char log[200], screen[80]; } line[BTW_LINES];
+    struct { char log[240], screen[80]; } line[BTW_LINES];
     /* main thread only */
     int started;
 } g_btw;
@@ -625,7 +653,7 @@ btw_find_pad(int ms, BtwSeen *seen)
 
 /* Writes one report. Returns 1 when the transfer was started. */
 static int
-btw_write(int handle, unsigned interval, uint8_t large, uint8_t small)
+btw_write(int handle, unsigned interval, uint8_t mode, uint8_t large, uint8_t small)
 {
     long until = btw_now() + 200;
     (void)btw_chip_reap(NULL);
@@ -635,7 +663,7 @@ btw_write(int handle, unsigned interval, uint8_t large, uint8_t small)
         usleep(500);
         (void)btw_chip_reap(NULL);
     }
-    btw_frame(g_btw_chip.buf[BTW_X_OUT], (unsigned)handle, interval, large, small);
+    btw_frame(g_btw_chip.buf[BTW_X_OUT], (unsigned)handle, interval, mode, large, small);
     return btw_chip_start(BTW_X_OUT, BTW_FRAME_LEN);
 }
 
@@ -651,6 +679,7 @@ btw_thread(void *unused)
     int handle = -1, looks = 0, tested = 0;
     enum { SERVING, AFTER_READS, TEST, AFTER_TEST } stage = SERVING;
     unsigned interval = BTW_INTERVAL;
+    uint8_t mode = BTW_QUIET;
     long t_value = 0, t_look = 0, t_fail = 0, t_stage = 0;
     unsigned long written = 0, failed = 0;
     char trail[96];
@@ -673,7 +702,7 @@ btw_thread(void *unused)
         if (want != pad) {                      /* the pad left, or came back */
             /* A new number means that the old link may be gone: not a word to it. */
             if (handle >= 0 && !want && !g_btw.silent && (motors.large || motors.small))
-                (void)btw_write(handle, interval, 0, 0);
+                (void)btw_write(handle, interval, mode, 0, 0);
             motors = (BtwMotors){0};
             pad = want;
             handle = -1;
@@ -705,13 +734,15 @@ btw_thread(void *unused)
             interval = btw_interval(&seen);
             if (!interval)
                 interval = BTW_INTERVAL;
+            mode = seen.microphone ? BTW_MICROPHONE : BTW_QUIET;
             btw_post(handle < 0 && looks == BTW_LOOKS && !tested ?
                      "PoorDS4: DualShock 4 not found for rumble" : NULL,
                      "look=%d link=0x%03x full=%d minimal=%d mixed=%d packets=%u other=%u id=0x%02x "
-                     "channel=0x%x interval_us=%u pairs=%u interval_sent=%u pending=%d",
+                     "length=%u holds=%02x%02x channel=0x%x interval_us=%u pairs=%u interval_sent=%u "
+                     "mode_sent=0x%02x pending=%d",
                      looks, (unsigned)handle & 0xFFFFu, seen.full, seen.minimal, seen.mixed,
-                     seen.packets, seen.other, seen.other_id, seen.channel,
-                     seen.interval_us, seen.pairs, interval, g_btw_chip.busy[BTW_X_IN]);
+                     seen.packets, seen.other, seen.id, seen.length, seen.holds[0], seen.holds[1],
+                     seen.channel, seen.interval_us, seen.pairs, interval, mode, g_btw_chip.busy[BTW_X_IN]);
             if (handle >= 0 && !tested) {
                 stage = AFTER_READS;
                 t_stage = now + BTW_SETTLE_MS;
@@ -765,7 +796,7 @@ btw_thread(void *unused)
             (void)btw_chip_reap(NULL);
             continue;
         }
-        if (btw_write(handle, interval, large, small)) {
+        if (btw_write(handle, interval, mode, large, small)) {
             written++;
             btw_wrote(&motors, large, small, now);
             if (g_btw_chip.out_errors < 10) {
@@ -786,7 +817,7 @@ btw_thread(void *unused)
     /* Never leave a motor turning. */
     if (g_btw_chip.fd >= 0 && !g_btw_chip.dead && handle >= 0 && !g_btw.silent && (motors.large || motors.small))
         for (int i = 0; i < 2; ++i)
-            (void)btw_write(handle, interval, 0, 0);
+            (void)btw_write(handle, interval, mode, 0, 0);
     /* The close would cancel what is pending, so it waits for that, until
      * PoorDS4 ends if it must. Then only the end of the process is left. */
     int idle = btw_chip_idle(200);

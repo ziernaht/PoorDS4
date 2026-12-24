@@ -99,8 +99,12 @@ AnyPad PS5 by elmonomalvad0 (GPL-3.0-or-later) for the way to the console's
 Bluetooth chip, without including its source, and the PS Developer Wiki
 ("DS4-BT") for the output report. That pending transfers must not be cancelled
 was learned from BossQuickDock by ramalhoboss (GPL-3.0), and the Marvell/NXP
-chip's descriptor from an AnyPad fork by brunocdasilva79-dev. No code of either
-is included, but the check models that descriptor.
+chip's descriptor from an AnyPad fork by brunocdasilva79-dev. The longer input
+reports, and the byte that keeps the microphone on, are described in
+[hbashton's DS4Windows fork](https://github.com/hbashton/DS4Windows),
+[PadForge](https://github.com/hifihedgehog/PadForge) by hifihedgehog and
+[ds4mac](https://github.com/khallmark/ds4mac) by khallmark. No code of any of
+these is included, but the check models that descriptor.
 
 The experimental haptics (`payload/haptic_tap_game.h`, `payload/ds4_haptics.h`)
 use the hook, the integer sample conversion, the shaping rule and its constants
