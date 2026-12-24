@@ -2,10 +2,12 @@
 /* DualShock 4 rumble: the main thread's side. Included once, by the
  * supervisor. Off unless /data/poords4/ds4-rumble exists when PoorDS4 starts.
  *
- * The values are the ones the existing relay sends to the reader for
- * scePadSetVibration. That path is unchanged and still decides what is
- * valid: menus, stale commands, reconnects and session ends all stop the
- * motors here too. */
+ * The values are the ones a game gives scePadSetVibration. The existing
+ * relay takes them from the game every 33 ms, sends them to the reader and
+ * decides what is valid: menus, reconnects, failures and session ends. It is
+ * unchanged. Here the same record is only read, on every turn of the session
+ * loop (about 8 ms), so that a pad reacts sooner, and used only while the
+ * relay's route is good. */
 #ifndef POORDS4_DS4_RUMBLE_H
 #define POORDS4_DS4_RUMBLE_H
 
@@ -16,6 +18,9 @@
 #define DS4_RUMBLE_CHECK_MS 250u
 #define DS4_RUMBLE_SILENT_MS 200u       /* a pad normally sends every few ms */
 #define DS4_RUMBLE_LOST_MS  1000u       /* after this its link may be another one */
+#define DS4_RUMBLE_PULSE_NS UINT64_C(40000000)      /* a pulse too short to be seen lasts this long */
+#define DS4_RUMBLE_KEEP_NS  UINT64_C(250000000)     /* a value lasts so long when it cannot be read */
+#define DS4_RUMBLE_HUNG_NS  UINT64_C(750000000)     /* the reader owes the relay an answer */
 
 /* The DualShock 4 connection served by the writer. The writer can only tell
  * the pad's link by its input, so a connection is taken up only while it is
@@ -31,6 +36,11 @@ typedef struct {
     uint64_t input, input_at;   /* the time stamp of its last sample, and when it changed */
     unsigned inputs;            /* how often that was seen, 2 at most */
     int silent;
+    /* the game's vibration request */
+    uint64_t generation, seen;  /* the last one looked at */
+    uint64_t read_at, pulse_until, owed, owed_since;
+    uint8_t large, small;
+    int route_failed;
     /* since the session began */
     unsigned starts;
     uint8_t moving, top_large, top_small;
@@ -90,17 +100,86 @@ ds4_rumble_input(Ds4Rumble *r, uint64_t stamp, uint64_t now)
     return 0;
 }
 
-/* What the motors of the served pad should do now. */
-static void
-ds4_rumble_value(const Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes, uint64_t now, uint8_t *large, uint8_t *small)
+/* The relay's route for the served pad while it may move its motors. */
+static const PoorDS4GameRumbleRelay *
+ds4_rumble_route(Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes, uint64_t now)
 {
-    *large = *small = 0;
     if (!routes || r->slot < 0)
+        return NULL;
+    for (unsigned i = 0; i < POORDS4_MAX_SLOTS; ++i) {
+        const PoorDS4GameRumbleRelay *route = &routes[i];
+        if ((int)route->source_slot != r->slot || route->session != r->session || route->epoch != r->epoch)
+            continue;
+        if (route->failed)
+            r->route_failed = 1;
+        if (!route->enabled || route->failed || route->muted)
+            continue;
+        /* The relay sends again every 250 ms and the reader answers. When it
+         * hangs, its own output ends within a second, and so does this. */
+        if (!route->pending || route->sent != r->owed) {
+            r->owed = route->pending ? route->sent : 0;
+            r->owed_since = now;
+        }
+        if (now - r->owed_since > DS4_RUMBLE_HUNG_NS)
+            continue;
+        return route;
+    }
+    return NULL;
+}
+
+/* What the game wants of the served pad's motors, from its last request.
+ * read: whether command and published could be read this time. */
+static void
+ds4_rumble_request(Ds4Rumble *r, const PoorDS4GameRumbleRelay *route, int read,
+                   const PoorDS4GameOutputCommand *command, uint64_t published, uint64_t now)
+{
+    if (!route) {
+        r->large = r->small = 0;
+        r->pulse_until = 0;
         return;
-    for (unsigned i = 0; i < POORDS4_MAX_SLOTS; ++i)
-        if ((int)routes[i].source_slot == r->slot && routes[i].session == r->session &&
-            routes[i].epoch == r->epoch && poords4_game_rumble_motors(&routes[i], now, large, small))
-            return;
+    }
+    if (!read) {
+        if (now - r->read_at > DS4_RUMBLE_KEEP_NS)
+            r->large = r->small = 0;
+        return;
+    }
+    r->read_at = now;
+    if (r->generation != route->generation) {
+        r->generation = route->generation;
+        r->large = r->small = 0;
+        r->pulse_until = 0;
+    }
+    if (published && published != r->seen) {
+        uint64_t unseen = published - r->seen, pulse_age = (uint64_t)command->pulse_age_ms * UINT64_C(1000000);
+        PoorDS4Vibration want = {0};
+        r->seen = published;
+        /* The relay's own tests: of this route, after the last menu, not old. */
+        int good = command->generation == route->generation && command->session == route->session &&
+            command->epoch == route->epoch && command->created_at > route->resume_after &&
+            (command->created_at >= now || now - command->created_at <= POORDS4_OUTPUT_TIMEOUT_NS);
+        if (good)
+            want = command->vibration;
+        if (want.large_motor || want.small_motor) {
+            r->pulse_until = 0;
+        } else if (good && command->pulse_back && command->pulse_back < unseen &&
+                   (command->pulse.large_motor || command->pulse.small_motor) &&
+                   command->created_at - route->resume_after > pulse_age) {
+            /* On and off again since the last look: the game's side keeps the
+             * strength of such a pulse with the request that ended it. */
+            want = command->pulse;
+            r->pulse_until = now + DS4_RUMBLE_PULSE_NS;
+        }
+        if (!good)
+            r->pulse_until = 0;
+        if (want.large_motor || want.small_motor || !r->pulse_until) {
+            r->large = want.large_motor;
+            r->small = want.small_motor;
+        }
+    }
+    if (r->pulse_until && now >= r->pulse_until) {
+        r->large = r->small = 0;
+        r->pulse_until = 0;
+    }
 }
 
 #if defined(__PROSPERO__) || defined(POORDS4_DS4_RUMBLE_TEST)
@@ -175,7 +254,8 @@ ds4_rumble_service(pid_t reader_pid, intptr_t reader_args, uint64_t now)
                     r->connected, r->slot, r->pad);
 }
 
-/* After each relay tick, now in nanoseconds. routes NULL: the session is over. */
+/* On every turn of the session loop, now in nanoseconds. routes NULL: the
+ * session is over. */
 static void
 ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, uint64_t now)
 {
@@ -184,7 +264,14 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, uint64_t now)
     if (!r->on)
         return;
     ds4_rumble_listen(r, now / UINT64_C(1000000));
-    ds4_rumble_value(r, routes, now, &large, &small);
+    const PoorDS4GameRumbleRelay *route = ds4_rumble_route(r, routes, now);
+    PoorDS4GameOutputCommand command = {0};
+    uint64_t published = 0;
+    int read = route && wireless_ds4_game_rumble_request(route->game_pid, route->game_args,
+                                                         route->slot, &command, &published) == 0;
+    ds4_rumble_request(r, route, read, &command, published, now);
+    large = r->large;
+    small = r->small;
     ds4_bt_writer_feed(large, small);
     if ((large || small) && !r->moving)
         r->starts++;
@@ -194,9 +281,10 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, uint64_t now)
     if (small > r->top_small)
         r->top_small = small;
     if (!routes) {
-        poords4_log("[PoorDS4] DS4 RUMBLE session vibrations=%u strongest=%u/%u\n",
-                    r->starts, r->top_large, r->top_small);
+        poords4_log("[PoorDS4] DS4 RUMBLE session vibrations=%u strongest=%u/%u route_failed=%d\n",
+                    r->starts, r->top_large, r->top_small, r->route_failed);
         r->starts = 0;
+        r->route_failed = 0;
         r->top_large = r->top_small = 0;
     }
 }

@@ -113,9 +113,10 @@ Known limits and risks:
 | `off, no /data/poords4/ds4-rumble` | The file was missing at startup. |
 | `writer stopped: Bluetooth chip not opened, nodes ...` | No usable chip. The numbers are the errors of each device; `x` is another kind of device. |
 | `look=1 link=0x...` | The pad's link was found. `link=0xffff` means it was not. |
+| `interval_us=N ... interval_sent=N` | How often the pad sends input, in microseconds, and the value sent back to it in milliseconds so that this stays as it is. `pairs=0` means it could not be measured; then 8 is sent. |
 | `writer ready` | The chip took the test reports. |
 | `pad input stopped` / `back` | The pad sent nothing for 0.2 seconds, so writing paused. |
-| `session vibrations=N strongest=L/S` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. |
+| `session vibrations=N strongest=L/S route_failed=0` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. `route_failed=1` means that the console refused its own vibration call, which ends rumble for that session. |
 | `writer closed written=N failed=N` | The chip is closed again. |
 
 ## Diagnostics

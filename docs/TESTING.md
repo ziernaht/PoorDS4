@@ -28,7 +28,8 @@ transfers. It covers the following behavior.
 - Active DS4 vibration routing, menu suppression and old requests during recovery.
 - Optional Bluetooth rumble against a modeled chip: report layout and CRC, link
   detection, two pads, reconnects, pads that drop off, a stuck reader, stuck or
-  missing hardware, and motors stopped on menus, session end and shutdown.
+  missing hardware, motors stopped on menus, session end and shutdown, the
+  pad's own input interval kept, short pulses, and the time to the first report.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.
 - Reset rearming, stale supervisor identities and malformed development settings.
 - Partial setup failures, ownership changes and interrupted report replacement.

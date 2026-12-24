@@ -1411,9 +1411,9 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
                 rumbles[i].muted = (unsigned)focus.blocked;
             }
             game_rumble_routes_tick(rumbles,rumble_now,game_alive);
-            ds4_rumble_feed(rumbles,rumble_now);
             last_rumble_tick=rumble_now;
         }
+        ds4_rumble_feed(rumbles,rumble_now);
         GameFocusSlot *primary = &focus.slots[primary_slot];
         if (read_result != 0 || seq == last_seq)
             primary->missed++;

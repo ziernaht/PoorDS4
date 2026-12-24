@@ -57,7 +57,7 @@ static int logged(const char *t){for(int i=0;i<n_logs;i++)if(strstr(logs[i],t))r
 static int shown(const char *t){int n=0;for(int i=0;i<n_screens;i++)n+=!!strstr(screens[i],t);return n;}
 
 /* ---- the chip ---- */
-typedef struct {long at;unsigned handle;uint8_t large,small,flags;int ended;} Report;
+typedef struct {long at;unsigned handle;uint8_t large,small,flags,control;int ended;} Report;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static struct {
     int opens,closes,inits,uninits,open_error,gone,stuck,refuse,reads_started,reads_held_after_look;
@@ -84,10 +84,19 @@ static int fake_open(const char *path,int flags,...){
 }
 static int fake_close(int fd){(void)fd;pthread_mutex_lock(&lock);chip.closes++;pthread_mutex_unlock(&lock);return 0;}
 static int input_length=79;                       /* HID header and report */
+/* The pad's counter and clock: one report every input_every us, and the
+ * system takes input_taken of them between two that the writer gets. */
+static unsigned input_every=4000,input_taken,input_count=60,input_clock=65000*16/3;
 static int input(uint8_t *p,unsigned handle,uint8_t id){
     int n=input_length;
     uint8_t head[]={(uint8_t)handle,(uint8_t)(0x20u|handle>>8),(uint8_t)(n+4),0,(uint8_t)n,0,0x41,0,0xA1,id};
-    memset(p,0,(size_t)n+8);memcpy(p,head,sizeof head);return n+8;
+    memset(p,0,(size_t)n+8);memcpy(p,head,sizeof head);
+    if(id==0x11 && n>=14){
+        input_count+=1+input_taken;input_clock+=input_every*(1+input_taken);
+        unsigned clock=(unsigned)((uint64_t)input_clock*3/16);
+        p[18]=(uint8_t)(input_count<<2|3);p[21]=(uint8_t)clock;p[22]=(uint8_t)(clock>>8);
+    }
+    return n+8;
 }
 static int fake_request(unsigned long request,void *arg){
     if(chip.gone){errno=ENXIO;return -1;}
@@ -106,7 +115,7 @@ static int fake_request(unsigned long request,void *arg){
             const uint8_t *p=*chip.ep[x].ppBuffer;
             if(p[8]!=0x52 || p[9]!=0x11 || *chip.ep[x].pLength!=87)chip.command_writes++;
             memcpy(chip.raw,p,87);chip.raw_size=(int)*chip.ep[x].pLength;
-            chip.report[chip.reports++]=(Report){now_ms(),(p[0]|p[1]<<8)&0xfffu,p[16],p[15],p[12],0};
+            chip.report[chip.reports++]=(Report){now_ms(),(p[0]|p[1]<<8)&0xfffu,p[16],p[15],p[12],p[10],0};
         }
         return 0;
     }
@@ -145,7 +154,8 @@ static int fake_ioctl(int fd,unsigned long request,...){
 
 /* ---- the reader and the game ---- */
 static struct {int present;PoorDS4RumbleStatus s;long ack_at;} pad[4];
-static int input_stopped,input_unreadable,input_constant;
+static int input_stopped,input_unreadable,input_constant,game_unreadable,feeding;
+static pthread_mutex_t game_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint64_t input_time;
 static long ack_delay=5;
 static struct {uint64_t generation;int enabled;PoorDS4GameOutputCommand command;uint64_t published;} game[4];
@@ -169,14 +179,24 @@ int wireless_ds4_game_rumble_route(pid_t p,intptr_t a,unsigned slot,uint64_t gen
     (void)p;(void)a;(void)s;game[slot].generation=generation;game[slot].enabled=enabled;return 0;
 }
 int wireless_ds4_game_rumble_request(pid_t p,intptr_t a,unsigned slot,PoorDS4GameOutputCommand *c,uint64_t *published){
-    (void)p;(void)a;*c=game[slot].command;*published=game[slot].published;return 0;
+    (void)p;(void)a;if(game_unreadable && feeding)return -1;
+    pthread_mutex_lock(&game_lock);*c=game[slot].command;*published=game[slot].published;pthread_mutex_unlock(&game_lock);return 0;
 }
 static void connect_pad(unsigned slot,int on){pad[slot].present=1;pad[slot].s.session=9;pad[slot].s.epoch++;
     pad[slot].s.connected=(uint32_t)on;pad[slot].s.effect_active=0;pad[slot].s.handle=40+(int)slot;pad[slot].s.user=1+(int)slot;}
 static void vibrate(unsigned slot,uint8_t large,uint8_t small){
     PoorDS4RumbleStatus *s=&pad[slot].s;
+    pthread_mutex_lock(&game_lock);
     game[slot].command=(PoorDS4GameOutputCommand){.generation=game[slot].generation,.session=s->session,.epoch=s->epoch,
         .sequence=++game[slot].published,.created_at=now_ns(),.handle=s->handle,.user=s->user,.vibration={large,small}};
+    pthread_mutex_unlock(&game_lock);
+}
+/* On for a moment and off again, then more zeros: what the stub in the game
+ * leaves behind (game_bridge_publish_rumble). */
+static void pulse(unsigned slot,uint8_t large,uint8_t small,unsigned zeros){
+    vibrate(slot,large,small);
+    for(unsigned i=1;i<=zeros;i++){vibrate(slot,0,0);game[slot].command.pulse=(PoorDS4Vibration){large,small};
+        game[slot].command.pulse_age_ms=2;game[slot].command.pulse_back=(uint16_t)i;}
 }
 static PoorDS4GameRumbleRelay routes[4];
 static int in_game;
@@ -189,8 +209,8 @@ static void run_for(long ms){                    /* the supervisor's loop */
         if(in_game && before-tick>=33){
             tick=before;
             for(int i=0;i<4;i++)poords4_game_rumble_tick(&routes[i],now_ns(),1,0);
-            ds4_rumble_feed(routes,now_ns());
         }
+        if(in_game){feeding=1;ds4_rumble_feed(routes,now_ns());feeding=0;}
         if(now_ms()-before>slowest)slowest=now_ms()-before;
     }
 }
@@ -199,6 +219,9 @@ static void game_begins(unsigned slots){
     in_game=1;
 }
 static Report last(void){pthread_mutex_lock(&lock);Report r=chip.reports?chip.report[chip.reports-1]:(Report){0};pthread_mutex_unlock(&lock);return r;}
+/* The reports so far, for a look at them while the writer goes on. */
+static Report seen[2000];
+static int copy_reports(void){pthread_mutex_lock(&lock);int n=chip.reports;memcpy(seen,chip.report,sizeof seen);pthread_mutex_unlock(&lock);return n;}
 static int count(void){pthread_mutex_lock(&lock);int n=chip.reports;pthread_mutex_unlock(&lock);return n;}
 static int reading(void){pthread_mutex_lock(&lock);int n=chip.pending[0]+chip.pending[1]+chip.pending[2]+chip.pending[3];pthread_mutex_unlock(&lock);return n;}
 static void set_int(int *field,int value){pthread_mutex_lock(&lock);*field=value;pthread_mutex_unlock(&lock);}
@@ -219,8 +242,34 @@ static int ready(unsigned link){
     CHECK(chip.report[0].large==200 && chip.report[0].small==200 && chip.report[0].handle==link);
     CHECK(count()>=10 && count()<=16 && !last().large && !last().small);
     for(int i=0;i<3;i++)CHECK(!chip.report[chip.reports-1-i].large);
+    /* The pad goes on sending input as often as before. */
+    unsigned every=input_taken || input_every>62500?8:input_every<1000?1:(input_every+500)/1000;
+    for(int i=0,n=copy_reports();i<n;i++)CHECK(seen[i].control==(0xC0|every));
     return 0;
 }
+/* Two reports in a row across the wrap of counter and clock, and what counts
+ * as a change that cannot wait. */
+static int units(void){
+    BtwSeen at={.full=-1};uint8_t report[78]={0};
+    report[9]=63<<2;report[12]=0xF0;report[13]=0xFF;btw_time(&at,report);CHECK(!at.pairs && !btw_interval(&at));
+    unsigned clock=0xFFF0u+750u;                     /* 4 ms later */
+    report[9]=0;report[12]=(uint8_t)clock;report[13]=(uint8_t)(clock>>8);btw_time(&at,report);
+    CHECK(at.pairs==1 && at.interval_us==4000 && btw_interval(&at)==4);
+    BtwMotors m={.large=100,.wrote=1000};
+    CHECK(!btw_due(&m,100,0,1049) && btw_due(&m,100,0,1050) && !btw_due(&m,105,0,1049));
+    CHECK(btw_due(&m,112,0,1016) && btw_due(&m,88,0,1016) && btw_due(&m,100,1,1016) && !btw_due(&m,0,0,1015));
+    m.large=5;CHECK(btw_due(&m,0,0,1016));            /* a weak motor stops at once too */
+    m.large=0;CHECK(btw_due(&m,5,0,1016) && !btw_due(&m,0,0,5000));
+    return 0;
+}
+/* The interval is measured, whatever it is, also across the wrap of the
+ * counter (after 3 reports) and of the clock. */
+static int interval_1(void){input_every=1250;CHECK(!ready(0x045));CHECK(logged("interval_us=12") && logged("interval_sent=1"));ds4_rumble_stop();return 0;}
+static int interval_16(void){input_every=16000;CHECK(!ready(0x045));CHECK(logged("interval_sent=16"));ds4_rumble_stop();return 0;}
+/* Never two reports in a row: not known, so the value that is reported to work. */
+static int interval_gaps(void){input_taken=2;CHECK(!ready(0x045));CHECK(logged("pairs=0 interval_sent=8"));ds4_rumble_stop();return 0;}
+/* A pad that hardly sends must not be told to stop altogether (63). */
+static int interval_long(void){input_every=63000;CHECK(!ready(0x045));CHECK(logged("interval_sent=8"));ds4_rumble_stop();return 0;}
 
 static int normal(void){
     CHECK(!ready(0x045));
@@ -273,6 +322,79 @@ static int normal(void){
     pthread_mutex_lock(&lock);printf("frame=");for(int i=0;i<chip.raw_size;i++)printf("%02x",chip.raw[i]);printf("\n");pthread_mutex_unlock(&lock);
     return 0;
 }
+/* How long until the pad hears of a change, which a game makes at any moment.
+ * The relay alone looks every 33 ms. */
+static struct {long at;uint8_t level;} change[60];
+static _Atomic int changes_done;
+static void *game_thread(void *unused){
+    (void)unused;unsigned random=12345;
+    for(int i=0;i<60;i++){
+        random=random*1103515245u+12345u;usleep(50000+(random>>16)%17000);
+        change[i].level=(uint8_t)(i&1?0:60+i);change[i].at=now_ms();vibrate(0,change[i].level,0);
+    }
+    changes_done=1;return NULL;
+}
+static int quick(void){
+    pthread_t thread;
+    CHECK(!ready(0x045));game_begins(1);run_for(100);int k=count();
+    CHECK(!pthread_create(&thread,NULL,game_thread,NULL));
+    while(!changes_done)run_for(20);
+    pthread_join(thread,NULL);run_for(100);
+    long worst=0,total=0;int n=copy_reports();
+    for(int i=0;i<60;i++){
+        while(k<n && (seen[k].at<change[i].at || seen[k].large!=change[i].level))k++;
+        CHECK(k<n);
+        long took=seen[k].at-change[i].at;total+=took;if(took>worst)worst=took;
+    }
+    printf("latency_mean_ms=%.1f latency_worst_ms=%ld\n",(double)total/60,worst);
+    CHECK(total<=60*18 && worst<=60);            /* measured: 11 and 23 */
+    /* Small steps wait for the next repeat, large ones do not. */
+    vibrate(0,100,0);run_for(200);int before=count();
+    for(int i=0;i<20;i++){vibrate(0,(uint8_t)(100+i%4),0);run_for(16);}
+    CHECK(count()-before<=9);
+    ds4_rumble_stop();return 0;
+}
+/* A pulse shorter than one look at the game's record is still felt, once. */
+static int pulses(void){
+    CHECK(!ready(0x045));game_begins(1);run_for(100);
+    for(unsigned zeros=1;zeros<=3;zeros++){
+        int before=count(),on=0,edges=0;pulse(0,150,0,zeros);run_for(20);vibrate(0,0,0);
+        game[0].command.pulse=(PoorDS4Vibration){150,0};game[0].command.pulse_age_ms=22;game[0].command.pulse_back=(uint16_t)(zeros+1);
+        run_for(250);
+        for(int i=before,n=copy_reports();i<n;i++){on+=seen[i].large==150;edges+=seen[i].large && (i==before || !seen[i-1].large);}
+        CHECK(on>=1 && edges==1 && !last().large);
+        int k=before;while(!seen[k].large)k++;
+        long start=seen[k].at;while(seen[k].large)k++;
+        CHECK(seen[k].at-start>=30 && seen[k].at-start<=80);
+    }
+    /* Not one from before the menu closed, and not one that is too old. */
+    routes[0].muted=1;run_for(60);pulse(0,150,0,1);vibrate(0,120,0);run_for(60);
+    int before=count();routes[0].muted=0;routes[0].resume_after=now_ns();run_for(200);
+    CHECK(count()==before);
+    /* It began before the menu closed and ended after. */
+    routes[0].muted=1;run_for(60);vibrate(0,150,0);usleep(10000);
+    routes[0].muted=0;routes[0].resume_after=now_ns();usleep(2000);vibrate(0,0,0);
+    game[0].command.pulse=(PoorDS4Vibration){150,0};game[0].command.pulse_age_ms=12;game[0].command.pulse_back=1;
+    run_for(100);CHECK(count()==before);
+    /* One that was seen while it was on is not repeated when it ends. */
+    vibrate(0,150,0);run_for(25);CHECK(last().large==150);
+    vibrate(0,0,0);game[0].command.pulse=(PoorDS4Vibration){150,0};game[0].command.pulse_age_ms=25;game[0].command.pulse_back=1;
+    long ended=now_ms();run_for(150);int n=copy_reports();
+    for(int i=0;i<n;i++)CHECK(!seen[i].large || seen[i].at<=ended+20);
+    /* From a call that was under way while the route was renewed. */
+    before=count();game[0].generation--;vibrate(0,120,0);run_for(60);CHECK(count()==before && routes[0].enabled);
+    game[0].generation++;vibrate(0,110,0);run_for(60);CHECK(last().large==110);
+    vibrate(0,0,0);run_for(200);
+    before=count();routes[0].resume_after=0;
+    vibrate(0,120,0);game[0].command.created_at-=1500000000u;run_for(60);CHECK(count()==before);
+    ds4_rumble_stop();return 0;
+}
+/* The record of the game cannot be read: the last value for a moment, not for good. */
+static int unreadable(void){
+    CHECK(!ready(0x045));game_begins(1);run_for(50);vibrate(0,100,0);run_for(100);CHECK(last().large==100);
+    game_unreadable=1;run_for(120);CHECK(last().large==100);run_for(300);CHECK(!last().large);
+    ds4_rumble_stop();return 0;
+}
 static int off(void){
     set_link(0x045,0x11,0);connect_pad(0,1);ds4_rumble_start();game_begins(1);vibrate(0,200,200);run_for(300);
     CHECK(!g_btw.started && !chip.opens && !chip.reports && logged("DS4 RUMBLE off"));
@@ -283,6 +405,7 @@ static int two(void){
     set_link(0x045,0x11,0x047);connect_pad(0,1);connect_pad(1,1);ds4_rumble_start();run_for(600);
     CHECK(!chip.opens && logged("pads=2 serving slot=-1"));
     connect_pad(0,0);set_link(0x047,0x11,0);run_for(1300);
+    pad[1].s.epoch=pad[0].s.epoch+1;run_for(700);    /* the same numbers as the other pad has below */
     CHECK(shown("rumble ready")==1 && last().handle==0x047);
     /* The other one returns: only the pad that is known gets reports. */
     set_link(0x045,0x11,0x047);connect_pad(0,1);run_for(400);
@@ -380,6 +503,7 @@ static int denied(void){
 }
 int main(int argc,char **argv){
     static const struct {const char *name;int (*run)(void);} all[]={{"normal",normal},{"off",off},{"two",two},{"mixed",mixed},
+        {"quick",quick},{"pulses",pulses},{"unreadable",unreadable},{"units",units},{"interval_1",interval_1},{"interval_16",interval_16},{"interval_gaps",interval_gaps},{"interval_long",interval_long},
         {"other_pad",other_pad},{"minimal",minimal},{"wrong_size",wrong_size},{"dropped",dropped},{"reader_hangs",reader_hangs},{"no_time",no_time},{"silent",silent},{"stuck",stuck},{"refused",refused},{"gone",gone},{"no_acl",no_acl},{"denied",denied}};
     chip.descriptor=descriptor;chip.descriptor_size=sizeof descriptor;
     for(unsigned i=0;argc>1 && i<sizeof all/sizeof all[0];i++)
@@ -414,6 +538,8 @@ with tempfile.TemporaryDirectory(prefix="poords4-ds4-rumble-") as temporary:
         for n, process in runs.items():
             out, err = process.communicate(timeout=60)
             groups[n] = {"compiled": True, "passed": process.returncode == 0, "error": err[-3000:]}
+            if "latency_" in out:
+                groups[n]["latency_ms"] = out.split()
             if "frame=" in out:
                 frame = bytes.fromhex(out.split("frame=")[1].split()[0])
         crc = bool(frame) and len(frame) == 87 and \

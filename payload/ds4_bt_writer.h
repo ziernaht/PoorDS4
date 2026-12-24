@@ -27,8 +27,13 @@
  *  - Nothing is opened until exactly one DualShock 4 is connected.
  *  - The chip is read only to find the pad's link: once per connection, for
  *    400 ms at most, three tries at most.
- *  - A report is written when a value changes, then every 50 ms while a
- *    motor turns, instead of every 16 ms.
+ *  - A report is written when a value changes by 5 % or more, then every
+ *    50 ms while a motor turns, instead of every 16 ms.
+ *  - The pad keeps the input rate it had. The report carries the interval at
+ *    which the pad sends input, in ms, in the low 6 bits of its second byte
+ *    (Linux, hid-playstation.c). A fixed 0xC8 sets 8 ms, 125 samples a
+ *    second. Here the interval is measured before the first report and sent
+ *    back unchanged. 8 is used only when it could not be measured.
  *  - Nothing is written while the pad sends no input. Packets for a link that
  *    dropped would pile up in the chip, which all controllers share. The
  *    system cannot count these packets, so it cannot hold them back.
@@ -53,6 +58,11 @@
 #define BTW_FLAGS      0x03u    /* motors and light bar */
 #define BTW_BLUE       0x40u    /* the light bar colour that goes with them */
 #define BTW_POLL_US    8000
+#define BTW_SERVE_US   2000     /* with a pad to serve: a new value goes out sooner */
+#define BTW_STEP       12       /* smaller changes wait for the next repeat */
+#define BTW_INTERVAL   8        /* ms, when the pad's own is not known */
+#define BTW_PAIRS      3        /* measurements of it wanted */
+#define BTW_PAIRS_MS   40       /* and the longest wait for them once the link is known */
 #define BTW_HOLD_MS    250      /* the main thread repeats values; silence means stop */
 #define BTW_PERIOD_MS  16       /* least time between two reports */
 #define BTW_REFRESH_MS 50       /* repeat of an unchanged value */
@@ -78,9 +88,10 @@ btw_crc(uint32_t crc, const uint8_t *p, int n)
     return crc;
 }
 
-/* The whole ACL packet for one output report 0x11. */
+/* The whole ACL packet for one output report 0x11. interval: how often the
+ * pad sends input, 1 to 62 ms. */
 static void
-btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, uint8_t large, uint8_t small)
+btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, unsigned interval, uint8_t large, uint8_t small)
 {
     static const uint8_t seed = 0xA2;
     uint8_t *rep = pkt + 9;
@@ -92,7 +103,7 @@ btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, uint8_t large, uint8_t sm
     pkt[6] = 0x40;                              /* L2CAP channel: the pad's HID control */
     pkt[8] = 0x52;                              /* HID SET_REPORT, output */
     rep[0] = 0x11;
-    rep[1] = 0xC8;
+    rep[1] = (uint8_t)(0xC0u | (interval & 0x3Fu));
     rep[2] = 0x20;
     rep[3] = BTW_FLAGS;
     rep[4] = 0x04;
@@ -111,7 +122,40 @@ typedef struct {
     int minimal;                /* a link that sent report 0x01, only for the log */
     unsigned packets, other;    /* ACL packets, and HID input with another id */
     uint8_t other_id;
+    /* the pad's input interval, from its own report counter and clock */
+    int timed;                  /* count and clock hold an earlier report */
+    unsigned count, clock;
+    unsigned pairs, interval_us;
 } BtwSeen;
+
+/* Input report 0x11 of the pad: a 6-bit counter that goes up with each report
+ * and a 16-bit clock in units of 16/3 us. Reports may be missing here, since
+ * the system reads the chip too: only two in a row are compared. */
+static void
+btw_time(BtwSeen *seen, const uint8_t *report)
+{
+    unsigned count = report[9] >> 2, clock = (unsigned)report[12] | (unsigned)report[13] << 8;
+    unsigned units = (clock - seen->clock) & 0xFFFFu;
+    if (seen->timed && count == ((seen->count + 1u) & 0x3Fu) && units) {
+        unsigned us = units * 16u / 3u;
+        if (!seen->pairs || us < seen->interval_us)
+            seen->interval_us = us;
+        seen->pairs++;
+    }
+    seen->timed = 1;
+    seen->count = count;
+    seen->clock = clock;
+}
+
+/* The interval in whole ms for the pad's output report, 0: not known. */
+static unsigned
+btw_interval(const BtwSeen *seen)
+{
+    unsigned ms = (seen->interval_us + 500u) / 1000u;
+    if (!seen->pairs || seen->interval_us < 500u)
+        return 0;
+    return ms > 62u ? 0 : ms;
+}
 
 /* One ACL packet. A DualShock 4 sends report 0x11, 78 bytes long. A DualSense
  * sends 0x31. Report 0x01 may come from any device: never written to. */
@@ -130,6 +174,8 @@ btw_look(BtwSeen *seen, const uint8_t *p, int n)
         if (seen->full >= 0 && seen->full != handle)
             seen->mixed = 1;
         seen->full = handle;
+        if (n >= 8 + 79)
+            btw_time(seen, p + 9);
     } else if (p[9] == 0x01) {
         seen->minimal = handle;
     } else {
@@ -202,14 +248,21 @@ typedef struct {
     long wrote;
 } BtwMotors;
 
-/* Is a report due? Changes go out at once (16 ms apart at least), unchanged
- * values are repeated, and a stop is written BTW_ZEROS times: a lost stop
- * would leave a motor turning. */
+/* A start, a stop or a step that can be felt. */
+static int
+btw_step(uint8_t from, uint8_t to)
+{
+    return !from != !to || from - to >= BTW_STEP || to - from >= BTW_STEP;
+}
+
+/* Is a report due? Changes go out at once (16 ms apart at least), the present
+ * value is repeated, and a stop is written BTW_ZEROS times: a lost stop would
+ * leave a motor turning. */
 static int
 btw_due(const BtwMotors *m, uint8_t large, uint8_t small, long now)
 {
     long since = now - m->wrote;
-    if (large != m->large || small != m->small)
+    if (btw_step(m->large, large) || btw_step(m->small, small))
         return since >= BTW_PERIOD_MS;
     return (large || small || m->zeros > 0) && since >= BTW_REFRESH_MS;
 }
@@ -498,20 +551,26 @@ btw_chip_open(char *trail, size_t trail_size)
     return 1;
 }
 
-/* Reads the chip until an input report shows the pad's link, or ms go by.
- * Afterwards no read is pending: every incoming packet is the system's
+/* Reads the chip until input reports show the pad's link and its interval, or
+ * ms go by. Afterwards no read is pending: every incoming packet is the system's
  * again. Returns 0 when the chip is gone or a read could not be stopped. */
 static int
 btw_find_pad(int ms, BtwSeen *seen)
 {
     long until = btw_now() + ms;
+    int found = 0;
     *seen = (BtwSeen){.full = -1, .minimal = -1};
-    while (!g_btw.quit && !g_btw_chip.dead && seen->full < 0 && btw_now() < until) {
+    while (!g_btw.quit && !g_btw_chip.dead && seen->pairs < BTW_PAIRS && btw_now() < until) {
         for (int i = 0; i < g_btw_chip.n_reads; ++i)
             if (!g_btw_chip.busy[i])
                 (void)btw_chip_start(i, BTW_ACL_MAX);
         if (!btw_chip_reap(seen))
             usleep(1000);
+        if (seen->full >= 0 && !found) {
+            found = 1;
+            if (until > btw_now() + BTW_PAIRS_MS)
+                until = btw_now() + BTW_PAIRS_MS;
+        }
     }
     for (int i = 0; i < BTW_READS; ++i)
         if (g_btw_chip.busy[i])
@@ -525,7 +584,7 @@ btw_find_pad(int ms, BtwSeen *seen)
 
 /* Writes one report. Returns 1 when the transfer was started. */
 static int
-btw_write(int handle, uint8_t large, uint8_t small)
+btw_write(int handle, unsigned interval, uint8_t large, uint8_t small)
 {
     long until = btw_now() + 200;
     (void)btw_chip_reap(NULL);
@@ -535,7 +594,7 @@ btw_write(int handle, uint8_t large, uint8_t small)
         usleep(500);
         (void)btw_chip_reap(NULL);
     }
-    btw_frame(g_btw_chip.buf[BTW_X_OUT], (unsigned)handle, large, small);
+    btw_frame(g_btw_chip.buf[BTW_X_OUT], (unsigned)handle, interval, large, small);
     return btw_chip_start(BTW_X_OUT, BTW_FRAME_LEN);
 }
 
@@ -549,13 +608,14 @@ btw_thread(void *unused)
     BtwSeen seen;
     uint32_t pad = 0, last = g_btw.value;
     int handle = -1, looks = 0, tested = 0;
+    unsigned interval = BTW_INTERVAL;
     long t_value = 0, t_look = 0, t_fail = 0, t_test = 0;
     unsigned long written = 0, failed = 0;
     char trail[96];
     (void)unused;
 
     while (!g_btw.quit) {
-        usleep(BTW_POLL_US);
+        usleep(handle >= 0 ? BTW_SERVE_US : BTW_POLL_US);
         long now = btw_now();
         uint32_t want = g_btw.pad, value = g_btw.value;
         uint8_t large = 0, small = 0;
@@ -563,7 +623,7 @@ btw_thread(void *unused)
         if (want != pad) {                      /* the pad left, or came back */
             /* A new number means that the old link may be gone: not a word to it. */
             if (handle >= 0 && !want && !g_btw.silent && (motors.large || motors.small))
-                (void)btw_write(handle, 0, 0);
+                (void)btw_write(handle, interval, 0, 0);
             motors = (BtwMotors){0};
             pad = want;
             handle = -1;
@@ -593,11 +653,16 @@ btw_thread(void *unused)
             now = btw_now();
             t_look = now + BTW_LOOK_GAP_MS;
             handle = btw_link(&seen);
+            interval = btw_interval(&seen);
+            if (!interval)
+                interval = BTW_INTERVAL;
             btw_post(handle < 0 && looks == BTW_LOOKS && !tested ?
                      "PoorDS4: DualShock 4 not found for rumble" : NULL,
-                     "look=%d link=0x%03x full=%d minimal=%d mixed=%d packets=%u other=%u id=0x%02x",
+                     "look=%d link=0x%03x full=%d minimal=%d mixed=%d packets=%u other=%u id=0x%02x "
+                     "interval_us=%u pairs=%u interval_sent=%u",
                      looks, (unsigned)handle & 0xFFFFu, seen.full, seen.minimal, seen.mixed,
-                     seen.packets, seen.other, seen.other_id);
+                     seen.packets, seen.other, seen.other_id,
+                     seen.interval_us, seen.pairs, interval);
             if (handle >= 0 && !tested)
                 t_test = now + BTW_TEST_MS;
             else if (handle >= 0)
@@ -639,7 +704,7 @@ btw_thread(void *unused)
             (void)btw_chip_reap(NULL);
             continue;
         }
-        if (btw_write(handle, large, small)) {
+        if (btw_write(handle, interval, large, small)) {
             written++;
             btw_wrote(&motors, large, small, now);
             if (g_btw_chip.out_errors < 10) {
@@ -662,7 +727,7 @@ btw_thread(void *unused)
     if (g_btw_chip.fd >= 0 && !g_btw_chip.dead && handle >= 0) {
         if (!g_btw.silent && (motors.large || motors.small))
             for (int i = 0; i < 2; ++i)
-                (void)btw_write(handle, 0, 0);
+                (void)btw_write(handle, interval, 0, 0);
         for (int i = 0; i < 100 && g_btw_chip.busy[BTW_X_OUT]; ++i)
             if (!btw_chip_reap(NULL))
                 usleep(1000);
