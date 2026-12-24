@@ -16,6 +16,13 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--payload", type=Path, default=Path(__file__).resolve().parents[2] / "payload")
 payload = parser.parse_args().payload.resolve()
 
+# The session loop's own code for a pad that has fallen silent.
+main = (payload / "game_pad_bridge_main.c").read_text(encoding="utf-8")
+RELEASE = ""
+for name in ("make_neutral_connected_pad", "release_ended_input"):
+    start = main.index("static void\n%s(" % name)
+    RELEASE += main[start:main.index("\n}\n", start) + 3]
+
 USB_HEADER = r'''
 #pragma once
 #include <stdint.h>
@@ -227,6 +234,7 @@ static int fake_ioctl(int fd,unsigned long request,...){
 #undef access
 static int asking(void){return g_btw_chip.seen!=NULL;}      /* on the writer's thread */
 
+@RELEASE@
 /* ---- the reader and the game ---- */
 static struct {int present,dualsense,rejects;uint8_t count;PoorDS4RumbleStatus s;long ack_at;uint64_t to;} pad[4];
 static int refusals;                             /* commands sent while one was unanswered */
@@ -728,20 +736,31 @@ static int unreadable(void){
     game_unreadable=1;run_for(120);CHECK(last().large==100);run_for(300);CHECK(!last().large);
     ds4_rumble_stop();return 0;
 }
+/* What the game gets when that pad was held like this. */
+static int held(void){
+    ScePadData p;memset(&p,0,sizeof p);p.connected=1;p.buttons=0x200;p.leftStick.x=178;p.leftStick.y=110;p.rightStick.x=165;p.rightStick.y=174;
+    p.analogButtons.r2=255;p.touchData.fingers=1;p.timestamp=313289274;p.count=7;
+    ScePadData before=p;release_ended_input(1,&p);if(memcmp(&p,&before,sizeof p))return -1;     /* another player's */
+    release_ended_input(0,&p);
+    if(p.timestamp!=before.timestamp || p.count!=before.count || p.connected!=1)return -1;
+    if(!memcmp(&p,&before,sizeof p))return 1;
+    return p.buttons || p.analogButtons.l2 || p.analogButtons.r2 || p.touchData.fingers || p.leftStick.x!=128 || p.leftStick.y!=128 ||
+        p.rightStick.x!=128 || p.rightStick.y!=128?-1:0;
+}
 /* What happened on the console in the fourth test: the pad's input ends in the
  * middle of a shot, the system goes on giving its last sample, and then the
  * player takes a DualSense. It shows up in the same place. */
 static int dualsense(int busy){
     CHECK(!ready(0x045));game_begins(1);run_for(100);CHECK(!ds4_rumble_input_ended(0));
     vibrate(0,90,30);run_for(150);CHECK(last().large==90);
-    input_stopped=1;run_for(150);CHECK(!ds4_rumble_input_ended(0));
-    run_for(250);CHECK(ds4_rumble_input_ended(0) && !ds4_rumble_input_ended(1) && !reading() && logged("silent pad: written="));
+    CHECK(held()==1);input_stopped=1;run_for(150);CHECK(!ds4_rumble_input_ended(0) && held()==1);
+    run_for(250);CHECK(ds4_rumble_input_ended(0) && !ds4_rumble_input_ended(1) && !held() && !reading() && logged("silent pad: written="));
     vibrate(0,0,0);run_for(100);
     set_link(0,0x11,0);pad[0].dualsense=1;connect_pad(0,1);input_stopped=0;
     int before=writes();pthread_mutex_lock(&lock);int reads=chip.reads_started;pthread_mutex_unlock(&lock);
     for(int i=0;i<60;i++){if(busy)vibrate(0,0,0);run_for(40);}
     pthread_mutex_lock(&lock);int same=chip.reads_started==reads;pthread_mutex_unlock(&lock);
-    CHECK(same && !reading() && writes()==before && logged("connection=2 is another controller") && !ds4_rumble_input_ended(0));
+    CHECK(same && !reading() && writes()==before && logged("connection=2 is another controller") && !ds4_rumble_input_ended(0) && held()==1);
     /* And back: nothing of the pad's first packets is taken before it is there. */
     pad[0].dualsense=0;set_link(0x046,0x11,0);connect_pad(0,1);
     for(int i=0;i<40;i++){if(busy)vibrate(0,0,0);run_for(30);}
@@ -1025,7 +1044,7 @@ with tempfile.TemporaryDirectory(prefix="poords4-ds4-rumble-") as temporary:
     (root / "haptics/ds4-rumble").touch()
     (root / "haptics/ds4-haptics").write_text("80\n")
     (root / "off/ds4-haptics").touch()               # alone it does nothing
-    (root / "check.c").write_text(PROGRAM, encoding="utf-8")
+    (root / "check.c").write_text(PROGRAM.replace("@RELEASE@", RELEASE), encoding="utf-8")
     cc = os.environ.get("POORDS4_HOST_CC", "gcc")
     extra = os.environ.get("POORDS4_RUMBLE_TEST_CFLAGS", "").split()
     groups, frame, build_error = {}, None, ""
@@ -1052,6 +1071,7 @@ with tempfile.TemporaryDirectory(prefix="poords4-ds4-rumble-") as temporary:
     passed = bool(groups) and all(g["passed"] for g in groups.values())
     print(json.dumps({"compiled": not build_error, "passed": passed, "groups": groups, "error": build_error[-4000:],
                       "sources": {n: hashlib.sha256((payload / n).read_bytes()).hexdigest()
-                                  for n in ("ds4_bt_writer.h", "ds4_rumble.h", "ds4_haptics.h", "game_rumble_relay.h")},
+                                  for n in ("ds4_bt_writer.h", "ds4_rumble.h", "ds4_haptics.h", "game_rumble_relay.h",
+                                            "game_pad_bridge_main.c")},
                       "console_contacted": False, "physical_rumble_verified": False}, indent=2))
 sys.exit(0 if passed else 1)
