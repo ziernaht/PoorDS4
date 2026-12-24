@@ -86,7 +86,7 @@ static struct {
     Report *last_out;int echoes,sent;
     /* the pad's control channel, what it answers there, and on which channels
      * the console gets that and the pad's input */
-    unsigned control,input_channel;uint8_t code,code_ps4;int deaf,no_echo,others,rejects;
+    unsigned control,input_channel;uint8_t code,code_ps4;int deaf,no_echo,others,stray,rejects;
     struct {uint64_t due;uint8_t bytes[4];int length,sure;unsigned channel;} answer[8];
     unsigned answers_in,answers_out,answer_ms;uint64_t other_due,input_due;
     int ahead,arrived;                           /* packets that go to the system before the writer's read; its length */
@@ -187,6 +187,9 @@ static void sent(const uint8_t *p,int size){
     if(!test && chip.reports<2000){
         memcpy(chip.raw,p,87);chip.raw_size=size;chip.report[chip.reports]=r;chip.last_out=&chip.report[chip.reports++];
         if(r.header==0xA2?channel!=chip.control+1 || !(chip.deaf || (chip.code && chip.code_ps4)):channel!=chip.control || r.header!=0x52)chip.wrong_channel++;
+    }
+    if(ours && chip.stray && channel!=chip.control && !(chip.stray>>(channel-0x40)&1)){     /* the system asked at that moment, once per channel */
+        static const uint8_t zero;chip.stray|=1<<(channel-0x40);answers(chip.input_channel-1,1,&zero,1);
     }
     if(ours && channel==chip.control && r.header==0x52 && !chip.deaf)answers(chip.input_channel-1,1,r.flags==0xF1?&chip.code_ps4:&chip.code,0);
     else if(ours && channel!=chip.control && channel!=chip.control+1 && chip.rejects){uint8_t reply[]={1,1,0,0};answers(1,4,reply,0);}
@@ -555,7 +558,7 @@ static int control_apart(void){
 /* Far away, it says that there is no such channel, and it answers questions of
  * the system all the time. */
 static int control_far(void){
-    chip.control=0x47;chip.input_channel=0x42;chip.others=300;chip.rejects=1;CHECK(!ready(0x045));
+    chip.control=0x47;chip.input_channel=0x42;chip.others=500;chip.stray=1<<20;chip.rejects=1;CHECK(!ready(0x045));
     CHECK(logged("control=0x47") && logged("serving=0x47/0x0") && !logged("rejects=0"));ds4_rumble_stop();return 0;
 }
 /* It refuses the short form and takes the PS4's. */
@@ -968,6 +971,9 @@ static int two(void){
     game_begins(3);run_for(50);int before=count();
     vibrate(0,111,0);run_for(150);CHECK(count()==before);
     vibrate(1,77,0);run_for(150);CHECK(last().large==77 && last().handle==0x047);
+    /* The microphone of the other one says nothing about this one. */
+    vibrate(1,0,0);run_for(700);set_link(0x045,0x13,0x047);
+    vibrate(1,78,0);run_for(150);CHECK(last().large==78 && last().mode==0x20 && last().handle==0x047);
     for(int i=before;i<chip.reports;i++)CHECK(chip.report[i].large!=111);
     ds4_rumble_stop();CHECK(!last().large && chip.closes==1);return 0;
 }
