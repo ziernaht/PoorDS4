@@ -76,6 +76,48 @@ log, `nonzero_ack` counts acknowledged commands with motor strength and
 `short_pulses` counts short requests recovered between polls. A native
 acknowledgment cannot confirm physical movement.
 
+### Experimental Bluetooth rumble
+
+Off by default. Create an empty file named `/data/poords4/ds4-rumble` and
+start PoorDS4 again to turn it on. Remove the file and start PoorDS4 again
+to turn it off. The file is read only at startup.
+
+PoorDS4 then also writes the game's ordinary two-motor commands
+(`scePadSetVibration`) to the DS4 over the console's own Bluetooth link.
+DualSense haptics and adaptive triggers are not converted. A game that uses
+nothing else stays silent.
+
+When a DS4 is connected, both motors turn for half a second and the message
+**PoorDS4: DualShock 4 rumble ready** appears. This happens once per start,
+before any game, and shows that the Bluetooth part works.
+
+Known limits and risks:
+
+- It opens the console's Bluetooth chip beside the system's driver. The branch
+  it is based on reported three lock-ups in which every controller stopped
+  responding until the console was restarted, and one shutdown after rest
+  mode. The cause is unknown. Save your game first and avoid rest mode while
+  it is on.
+- Only 13.42 with a CUH-ZCT2 class DS4 (`054c:09cc`) was reported to work,
+  with the original version. This version has not been tested on a console.
+- The pad is recognized by its input, so rumble starts only while exactly one
+  DS4 is connected. It stays with that pad when others join.
+- Nothing is written while the pad sends no input, for example out of range.
+- Third-party pads that never send the full input report are not supported.
+- The light bar turns dim blue once the pad has rumbled.
+
+`DS4 RUMBLE` lines in `game-pad-bridge.log` tell how far it got:
+
+| Line | Meaning |
+| --- | --- |
+| `off, no /data/poords4/ds4-rumble` | The file was missing at startup. |
+| `writer stopped: Bluetooth chip not opened, nodes ...` | No usable chip. The numbers are the errors of each device; `x` is another kind of device. |
+| `look=1 link=0x...` | The pad's link was found. `link=0xffff` means it was not. |
+| `writer ready` | The chip took the test reports. |
+| `pad input stopped` / `back` | The pad sent nothing for 0.2 seconds, so writing paused. |
+| `session vibrations=N strongest=L/S` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. |
+| `writer closed written=N failed=N` | The chip is closed again. |
+
 ## Diagnostics
 
 Send the matching build of `PoorDS4-status.elf` to export a bounded report.

@@ -17,6 +17,8 @@ typedef struct {
     uint64_t rebindings,cancellations,stale_requests,status_waits;
     uint64_t nonzero_acks, recovered_pulses;
     uint8_t large,small,pending_nonzero;
+    uint8_t sent_large,sent_small;
+    uint64_t sent_at;
 } PoorDS4GameRumbleRelay;
 
 static inline void
@@ -199,6 +201,7 @@ poords4_game_rumble_tick(PoorDS4GameRumbleRelay *relay,uint64_t now,int game_ali
         if(result || sequence!=relay->sent) {
             poords4_game_rumble_fail(relay,game_alive);return;
         }
+        relay->sent_large=large;relay->sent_small=small;relay->sent_at=now;
         relay->refresh_at=now>UINT64_MAX-UINT64_C(250000000)?UINT64_MAX:now+UINT64_C(250000000);
         if(!large && !small)relay->desired=0;
         else if(relay->desired==2) {
@@ -206,6 +209,20 @@ poords4_game_rumble_tick(PoorDS4GameRumbleRelay *relay,uint64_t now,int game_ali
             relay->large=relay->small=0;relay->desired=1;relay->refresh_at=0;
         }
     }
+}
+
+/* The motors as last submitted, for a second output (ds4_rumble.h). Returns 0
+ * and zeros whenever this route holds no live game command. A command is
+ * sent again every 250 ms. After three misses the reader is not answering,
+ * and the reader's own output ends within a second as well. */
+#define POORDS4_RUMBLE_STALE_NS UINT64_C(750000000)
+static inline int
+poords4_game_rumble_motors(const PoorDS4GameRumbleRelay *relay,uint64_t now,uint8_t *large,uint8_t *small)
+{
+    int live=relay->enabled && !relay->failed && !relay->muted && relay->desired &&
+        (now<=relay->sent_at || now-relay->sent_at<=POORDS4_RUMBLE_STALE_NS);
+    *large=live?relay->sent_large:0;*small=live?relay->sent_small:0;
+    return live;
 }
 
 static inline int

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Experimental, off by default: write the game's two-motor vibration to the
+  DS4 over the console's Bluetooth link. Enabled by an empty
+  `/data/poords4/ds4-rumble`. See [usage](docs/USAGE.md#experimental-bluetooth-rumble)
+  for the risks. Not yet tested on a console.
+
 ## v0.3.0
 
 Changes since [v0.2.0](https://github.com/ItsBlurf/PoorDS4/releases/tag/v0.2.0).

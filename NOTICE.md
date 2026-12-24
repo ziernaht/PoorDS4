@@ -92,4 +92,11 @@ Ghostcontrol's history also credits ItsDeidara, da-chemizt, Fsociety,
 Adailton Silva and sonik-br for earlier controller work.
 Ghostcontrol's USB implementations and binaries are outside this release.
 
+The experimental Bluetooth rumble writer (`payload/ds4_bt_writer.h`) is adapted
+from [Raid-evel's ds4-rumble-0.3.0 branch](https://github.com/Raid-evel/PoorDS4/tree/ds4-rumble-0.3.0)
+(1034ddf, GPL-3.0-or-later), including its console findings. That work credits
+AnyPad PS5 by elmonomalvad0 (GPL-3.0-or-later) for the way to the console's
+Bluetooth chip, without including its source, and the PS Developer Wiki
+("DS4-BT") for the output report.
+
 PoorDS4 is distributed under GPL-3.0-or-later. See [LICENSE](LICENSE).

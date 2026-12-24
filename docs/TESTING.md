@@ -26,6 +26,9 @@ transfers. It covers the following behavior.
   shutdown and close-failure handling, plus bounded V1/V2 discovery status reads.
 - Trigger request/query guards and concurrent per-player cache publication.
 - Active DS4 vibration routing, menu suppression and old requests during recovery.
+- Optional Bluetooth rumble against a modeled chip: report layout and CRC, link
+  detection, two pads, reconnects, pads that drop off, a stuck reader, stuck or
+  missing hardware, and motors stopped on menus, session end and shutdown.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.
 - Reset rearming, stale supervisor identities and malformed development settings.
 - Partial setup failures, ownership changes and interrupted report replacement.

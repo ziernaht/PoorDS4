@@ -343,6 +343,10 @@ poll_system_state_status(void)
     }
 }
 
+/* Optional DualShock 4 rumble, ds4_rumble.h */
+static void ds4_rumble_quit(void);
+static void ds4_rumble_idle(void);
+
 static int
 lifecycle_should_stop(void)
 {
@@ -389,6 +393,8 @@ lifecycle_should_stop(void)
         g_lifecycle_reason = LIFECYCLE_REASON_STOP_FILE;
         g_shutdown_requested = 1;
     }
+    if (g_shutdown_requested)
+        ds4_rumble_quit();
     return g_shutdown_requested != 0;
 }
 
@@ -399,6 +405,7 @@ sleep_interruptible(unsigned microseconds)
         if (lifecycle_should_stop())
             return -1;
         unsigned slice = microseconds > 100000u ? 100000u : microseconds;
+        ds4_rumble_idle();
         usleep(slice);
         microseconds -= slice;
     }
@@ -612,6 +619,14 @@ game_bridge_notify(const char *message)
     poords4_log(
         "[PoorDS4] notification result=0x%08x message=%s\n",
         (uint32_t)result, message ? message : "");
+}
+
+#include "ds4_rumble.h"
+
+static void
+ds4_rumble_idle(void)
+{
+    ds4_rumble_service(g_reader_pid, g_reader_args, monotonic_milliseconds());
 }
 
 typedef enum {
@@ -1396,6 +1411,7 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
                 rumbles[i].muted = (unsigned)focus.blocked;
             }
             game_rumble_routes_tick(rumbles,rumble_now,game_alive);
+            ds4_rumble_feed(rumbles,rumble_now);
             last_rumble_tick=rumble_now;
         }
         GameFocusSlot *primary = &focus.slots[primary_slot];
@@ -1823,6 +1839,7 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
             break;
         }
     }
+    ds4_rumble_feed(NULL,monotonic_milliseconds()*UINT64_C(1000000));
     if (g_shutdown_requested && end_reason == SESSION_END_STOP_REQUESTED)
         end_reason = SESSION_END_LIFECYCLE;
     int final_image_state = wireless_ds4_game_bridge_image_state(game_pid);
@@ -2278,6 +2295,7 @@ main(void)
     write_supervisor_state("waiting_for_game", -1, 0, 0, 1);
     game_bridge_notify(
         "PoorDS4: wireless DS4 ready; waiting for a PS5 game");
+    ds4_rumble_start();
 
     pid_t launch_candidate_pid = -1;
     uint64_t launch_candidate_since_ms = 0;
@@ -2842,6 +2860,7 @@ main(void)
     }
 
 cleanup:
+    ds4_rumble_stop();
     if (!g_reader_stop_uncertain && !g_skip_remote_cleanup && reader_pid >= 0 && reader_args != 0 &&
         process_alive(reader_pid)) {
         int reader_stop =
