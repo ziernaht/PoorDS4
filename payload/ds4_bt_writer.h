@@ -18,7 +18,8 @@
  *  - The report goes out as SET_REPORT (0x52) on the control channel 0x40
  *    with its CRC seeded with 0xA2. As DATA on the interrupt channel it also
  *    turns the motors, but the pad's speaker loses its sound.
- *  - Flags 0x03: motors and light bar. The light bar turns dim blue.
+ *  - Flags 0x03: motors and light bar. The light bar turns dim blue. (Not
+ *    kept: 0x01 leaves the light bar as the console set it.)
  *  - Reading the chip takes packets from the system's own reads. Pads
  *    stopped answering until a restart on three occasions, cause unknown.
  *
@@ -32,8 +33,9 @@
  * chip is not closed while something is pending, since that cancels it too. A
  * read that is no longer wanted ends with the next packet and is not repeated.
  * That this was the cause on that console is likely, not proven. Since then the
- * same console and pad were read, and 13 reports written, and went on working.
- * The pad did not vibrate: see "the pad's control channel" below.
+ * same console and pad were read and written to and went on working. The pad did
+ * not vibrate until its control channel was looked for (0x41 there, see below).
+ * Now it does, in the test and in a game.
  *
  * Different here, to touch the chip as little as possible:
  *  - Nothing is opened until exactly one DualShock 4 is connected.
@@ -42,11 +44,13 @@
  *    400 ms and 40 packets at most, three tries at most per connection. And
  *    then while the pad is asked for its control channel: mostly for a quarter
  *    of a second, for about two when it does not answer.
+ *    One more packet is read before a vibration that follows a rest, and all of
+ *    it is done again when a USB device appears or goes.
  *  - The first time, the writer waits after the reads, after the questions and
- *    after the test vibrations. If the pad's input ends there, it stops for
+ *    after the test vibration. If the pad's input ends there, it stops for
  *    good, and the log tells what came before.
  *  - A report is written when a value changes by 5 % or more, then every
- *    50 ms while a motor turns, instead of every 16 ms.
+ *    200 ms while a motor turns, instead of every 16 ms.
  *  - The pad keeps the input rate it had. The report carries the interval at
  *    which the pad sends input, in ms, in the low 6 bits of its second byte
  *    (Linux, hid-playstation.c). A fixed 0xC8 sets 8 ms, 125 samples a
@@ -80,8 +84,7 @@
 #define BTW_ECHO_LEN   12       /* 4 ACL + 4 L2CAP + 4 for the question */
 #define BTW_ECHO_ID    0xE7u
 #define BTW_ACL_MAX    1100
-#define BTW_FLAGS      0x03u    /* motors and light bar */
-#define BTW_COLOUR     0x40u    /* the light bar that goes with them: blue, green in the test */
+#define BTW_FLAGS      0x01u    /* motors only: the light bar stays as the console set it */
 #define BTW_QUIET      0x20u    /* the pad's audio mode: none */
 #define BTW_MICROPHONE 0xA1u    /* and with sound from its microphone */
 #define BTW_POLL_US    8000
@@ -94,7 +97,7 @@
 #define BTW_LAST_MS    100      /* the wait for the last read to end by itself */
 #define BTW_HOLD_MS    250      /* the main thread repeats values; silence means stop */
 #define BTW_PERIOD_MS  16       /* least time between two reports */
-#define BTW_REFRESH_MS 50       /* repeat of an unchanged value */
+#define BTW_REFRESH_MS 200      /* repeat of an unchanged value */
 #define BTW_ZEROS      3        /* reports written to stop the motors */
 #define BTW_LOOK_MS    400
 #define BTW_LOOKS      3
@@ -110,6 +113,9 @@
 #define BTW_PULSE_MS   250      /* on, and as long off */
 #define BTW_GROUP_GAP_MS 1500
 #define BTW_TEST_LEVEL 255
+#define BTW_USB_MS     100      /* how often the console's USB devices are counted */
+#define BTW_REST_MS    3000     /* after so long without a report the pad's audio mode is read again */
+#define BTW_MODE_MS    60       /* the wait for that */
 #define BTW_SETTLE_MS  2000     /* does the pad go on after the reads, and after the test? */
 #define BTW_ASKED_MS   1000     /* and after the questions? */
 #define BTW_GIVE_UP_MS 2000
@@ -134,7 +140,6 @@ typedef struct {
     uint8_t header;             /* HID header: 0x52 SET_REPORT, 0xA2 DATA */
     uint8_t mode;               /* the pad's audio mode */
     uint8_t flags, more;        /* what the report sets */
-    uint8_t test;               /* light bar green instead of blue */
 } BtwShape;
 
 /* SET_REPORT on the control channel: how the values are sent. */
@@ -145,11 +150,12 @@ btw_shape(unsigned control, uint8_t mode)
 }
 
 /* The same with every setting as a PS4 sends it to a first DualShock 4
- * (captured by SensePost, 2020): volumes as well, and no microphone. */
+ * (captured by SensePost, 2020), except the light bar: volumes as well, and no
+ * microphone. */
 static BtwShape
 btw_shape_ps4(unsigned control)
 {
-    return (BtwShape){.channel = (uint16_t)control, .header = 0x52, .mode = BTW_QUIET, .flags = 0xF3, .more = 0x44};
+    return (BtwShape){.channel = (uint16_t)control, .header = 0x52, .mode = BTW_QUIET, .flags = 0xF1, .more = 0x44};
 }
 
 /* DATA on the pad's input channel, which it opens right after control. It does
@@ -194,7 +200,6 @@ btw_frame(uint8_t pkt[BTW_FRAME_LEN], unsigned handle, const BtwShape *shape, un
     rep[4] = shape->more;
     rep[6] = small;                             /* on the right */
     rep[7] = large;                             /* on the left */
-    rep[shape->test ? 9 : 10] = BTW_COLOUR;     /* green or blue, the others stay 0 */
     if (shape->flags & 0xF0u) {                 /* headphones left, right, microphone, speaker */
         rep[21] = rep[22] = 0x43;
         rep[24] = 0x4F;
@@ -853,7 +858,6 @@ btw_find_control(int handle, uint8_t mode, unsigned interval, BtwSeen *seen, uin
     for (int round = 0; round < BTW_ROUNDS && !found; ++round)
         for (unsigned i = 0; i <= BTW_CHANNELS && !found && btw_here(seen, pad); ++i) {
             BtwShape shape = btw_shape(i ? 0x40u + i - 1u : first, mode);
-            shape.test = 1;
             if ((!i || shape.channel != first) && btw_ask(handle, &shape, interval, seen, pad, BTW_ASKS, 1) &&
                 btw_ask(handle, &shape, interval, seen, pad, BTW_SURE, BTW_SURE_MIN))
                 found = shape.channel;
@@ -862,8 +866,9 @@ btw_find_control(int handle, uint8_t mode, unsigned interval, BtwSeen *seen, uin
 }
 
 /* How to send values to this pad (serve), and what the start-up test tries:
- * group[i] is felt as i + 1 pulses in a row. Returns the number of groups, or 0
- * when the pad's input ended meanwhile. */
+ * group[i] is felt as i + 1 pulses in a row. That is one pulse in the way that
+ * will be used, unless the pad confirmed nothing. Returns the number of groups,
+ * or 0 when the pad's input ended meanwhile. */
 static int
 btw_learn(int handle, uint8_t mode, unsigned interval, BtwSeen *seen, uint32_t pad, BtwShape serve[2],
           BtwShape group[BTW_GROUPS][2])
@@ -875,22 +880,23 @@ btw_learn(int handle, uint8_t mode, unsigned interval, BtwSeen *seen, uint32_t p
     memset(group, 0, BTW_GROUPS * sizeof group[0]);
     memset(serve, 0, 2 * sizeof serve[0]);
     if (control) {
-        group[0][0] = btw_shape(control, mode);
-        group[1][0] = btw_shape_ps4(control);
-        group[2][0] = btw_shape_data(group[1][0]);
-        for (groups = 0; groups < 3; ++groups)
-            group[groups][0].test = 1;
-        if (btw_ask(handle, &group[1][0], interval, seen, pad, BTW_SURE, 1))
-            answer_ps4 = seen->answer;
-        serve[0] = answer && !answer_ps4 ? btw_shape_ps4(control) : btw_shape(control, mode);
-        if (answer && answer_ps4)               /* it refuses both */
-            serve[1] = btw_shape_data(serve[0]);
+        BtwShape ps4 = btw_shape_ps4(control);
+        serve[0] = btw_shape(control, mode);
+        if (answer) {                           /* it refuses the short form */
+            if (btw_ask(handle, &ps4, interval, seen, pad, BTW_SURE, 1))
+                answer_ps4 = seen->answer;
+            if (!answer_ps4)
+                serve[0] = ps4;
+            else                                /* and that one too */
+                serve[1] = btw_shape_data(serve[0]);
+        }
+        memcpy(group[0], serve, sizeof group[0]);
+        groups = 1;
     } else {
         /* Not a word from it: every likely pair of channels, in both ways that
          * a report can be sent. */
         for (groups = 0; groups < BTW_GROUPS; ++groups) {
             group[groups][0] = btw_shape(0x40u + (unsigned)groups, mode);
-            group[groups][0].test = 1;
             group[groups][1] = btw_shape_data(group[groups][0]);
         }
         serve[0] = btw_shape(seen->channel > 0x40u ? seen->channel - 1u : 0x40u, mode);
@@ -908,6 +914,51 @@ btw_learn(int handle, uint8_t mode, unsigned interval, BtwSeen *seen, uint32_t p
     return here ? groups : 0;
 }
 
+/* ---- what changes while it is connected ----
+ * Each report carries the pad's audio mode, and the console changes that mode
+ * by itself: the same pad was found in either on the same console. A report
+ * with the old one would turn it back. In the fourth console test the pad's
+ * input ended when a USB headset was plugged in during a vibration. That this
+ * was the reason is a guess. The chip is not read on a timer to find out: in one
+ * session of Raid-evel's with such a build the console lost every pad. So nothing
+ * is written for a while when the console's USB devices change, except a stop at
+ * once, and the pad is looked at again after that and after a rest. */
+
+/* Which USB devices the console has. */
+static uint64_t
+btw_usb_devices(void)
+{
+    uint64_t there = 0;
+    for (unsigned i = 0; i < 48; ++i) {
+        char path[24];
+        snprintf(path, sizeof path, "/dev/ugen%u.%u", i / 12u, i % 12u + 1u);
+        if (access(path, F_OK) == 0)
+            there |= UINT64_C(1) << i;
+    }
+    return there;
+}
+
+/* The pad's audio mode now, from one of its input reports, or -1 when its link
+ * sent none. */
+static int
+btw_mode_now(int handle)
+{
+    BtwSeen seen = {.full = -1, .minimal = -1};
+    long until = btw_now() + BTW_MODE_MS;
+    (void)btw_chip_reap();
+    g_btw_chip.seen = &seen;
+    while (!g_btw.quit && !g_btw.silent && !g_btw_chip.dead && seen.full < 0 && btw_now() < until) {
+        if (!g_btw_chip.busy[BTW_X_IN])
+            (void)btw_chip_start(BTW_X_IN, BTW_ACL_MAX);
+        if (!btw_chip_reap())
+            usleep(500);
+    }
+    g_btw_chip.seen = NULL;
+    if (btw_link(&seen) != handle)
+        return -1;
+    return seen.microphone ? BTW_MICROPHONE : BTW_QUIET;
+}
+
 /* ---- the writer ---- */
 
 static void *
@@ -922,7 +973,9 @@ btw_thread(void *unused)
     BtwShape shape[2] = {{0}}, serve[2] = {{0}}, tries[BTW_GROUPS][2];
     unsigned interval = BTW_INTERVAL;
     uint8_t mode = BTW_QUIET;
-    long t_value = 0, t_look = 0, t_fail = 0, t_stage = 0;
+    long t_value = 0, t_look = 0, t_fail = 0, t_stage = 0, t_usb = 0, t_written = 0;
+    uint64_t usb = 0;
+    int silent = 0;
     unsigned long written = 0, failed = 0;
     char trail[96];
     (void)unused;
@@ -968,6 +1021,7 @@ btw_thread(void *unused)
                 btw_post(NULL, "chip open nodes %s", trail);
             }
             looks++;
+            usb = btw_usb_devices();
             if (!btw_find_pad(BTW_LOOK_MS, &seen)) {
                 btw_post(lost, "writer stopped: the chip is gone");
                 break;
@@ -983,10 +1037,11 @@ btw_thread(void *unused)
                      "PoorDS4: DualShock 4 not found for rumble" : NULL,
                      "look=%d link=0x%03x full=%d minimal=%d mixed=%d packets=%u other=%u id=0x%02x "
                      "length=%u holds=%02x%02x channel=0x%x interval_us=%u pairs=%u interval_sent=%u "
-                     "mode_sent=0x%02x pending=%d",
+                     "mode_sent=0x%02x pending=%d usb=0x%llx",
                      looks, (unsigned)handle & 0xFFFFu, seen.full, seen.minimal, seen.mixed,
                      seen.packets, seen.other, seen.id, seen.length, seen.holds[0], seen.holds[1],
-                     seen.channel, seen.interval_us, seen.pairs, interval, mode, g_btw_chip.busy[BTW_X_IN]);
+                     seen.channel, seen.interval_us, seen.pairs, interval, mode, g_btw_chip.busy[BTW_X_IN],
+                     (unsigned long long)usb);
             if (handle >= 0 && !tested) {
                 stage = AFTER_READS;
                 t_stage = now + BTW_SETTLE_MS;
@@ -1001,8 +1056,28 @@ btw_thread(void *unused)
         if (handle < 0)
             continue;
         if (g_btw.silent) {
+            if (!silent)
+                btw_post(NULL, "silent pad: written=%lu last=%ldms ago value=%u/%u mode=0x%02x interval=%u",
+                         written, now - t_written, motors.large, motors.small, mode, interval);
+            silent = 1;
             (void)btw_chip_reap();
             continue;
+        }
+        silent = 0;
+        if (stage == SERVING && now >= t_usb) {
+            uint64_t there = btw_usb_devices();
+            t_usb = now + BTW_USB_MS;
+            if (there != usb) {
+                btw_post(NULL, "USB devices changed 0x%llx to 0x%llx: nothing is written for %d ms",
+                         (unsigned long long)usb, (unsigned long long)there, BTW_SETTLE_MS);
+                if (motors.large || motors.small)
+                    (void)btw_write_both(handle, shape, interval, 0, 0);
+                motors = (BtwMotors){0};
+                handle = -1;
+                looks = 0;
+                t_look = now + BTW_SETTLE_MS;
+                continue;
+            }
         }
 
         /* Once per run: the pad goes on after the reads and after the search for
@@ -1046,7 +1121,6 @@ btw_thread(void *unused)
                     stage = AFTER_TEST;
                     t_stage += BTW_SETTLE_MS;
                     memcpy(shape, serve, sizeof shape);
-                    motors.zeros = 1;           /* the light bar is blue again */
                 }
             }
         } else if (stage == AFTER_TEST) {
@@ -1054,7 +1128,8 @@ btw_thread(void *unused)
                 stage = SERVING;
                 tested = 1;
                 /* The chip took the reports. Only the user knows whether the pad moved. */
-                btw_post("PoorDS4: rumble test over. How many vibrations in a row did you feel?",
+                btw_post(groups > 1 ? "PoorDS4: rumble test over. How many vibrations in a row did you feel?" :
+                                      "PoorDS4: DualShock 4 rumble is ready",
                          "writer test done, the pad goes on link=0x%03x test_reports=%lu failed=%lu",
                          (unsigned)handle, written, failed);
             }
@@ -1069,8 +1144,16 @@ btw_thread(void *unused)
             (void)btw_chip_reap();
             continue;
         }
+        if (stage == SERVING && (large || small) && !motors.large && !motors.small &&
+            now - t_written >= BTW_REST_MS && btw_mode_now(handle) != mode) {
+            handle = -1;
+            looks = 0;
+            t_look = 0;
+            continue;
+        }
         if (btw_write_both(handle, shape, interval, large, small)) {
             written++;
+            t_written = btw_now();
             btw_wrote(&motors, large, small, now);
             if (g_btw_chip.out_errors < 10) {
                 t_fail = 0;

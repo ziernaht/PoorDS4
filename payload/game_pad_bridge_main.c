@@ -808,6 +808,18 @@ update_game_focus(GameInputFocus *focus, pid_t game_pid, unsigned tick)
     }
 }
 
+/* Only while DualShock 4 rumble is on, which watches that pad's input. */
+static void
+release_ended_input(unsigned reader_slot, ScePadData *pad)
+{
+    if (!ds4_rumble_input_ended(reader_slot))
+        return;
+    ScePadData last = *pad;
+    make_neutral_connected_pad(pad);
+    pad->timestamp = last.timestamp;
+    pad->count = last.count;
+}
+
 static int
 publish_game_pad(GameInputFocus *focus, pid_t game_pid, intptr_t bridge_args,
                  unsigned index, const ScePadData *source, int simulated)
@@ -1403,8 +1415,8 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
         /* Stop effects while the system UI owns input. A fresh game command
          * is required after the menu closes, even across an outstanding ACK. */
         uint64_t rumble_now=monotonic_milliseconds()*UINT64_C(1000000);
-        if (!last_rumble_tick || rumble_now-last_rumble_tick>=UINT64_C(33000000) ||
-            rumbles[0].muted != (unsigned)focus.blocked) {
+        if ((!last_rumble_tick || rumble_now-last_rumble_tick>=UINT64_C(33000000) ||
+             rumbles[0].muted != (unsigned)focus.blocked) && !ds4_rumble_holds_relay(rumble_now)) {
             for (unsigned i=0; i<POORDS4_MAX_SLOTS; i++) {
                 if (rumbles[i].muted && !focus.blocked)
                     rumbles[i].resume_after = rumble_now + UINT64_C(999999);
@@ -1446,6 +1458,8 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
                 input_frames++;
                 int neutral_for_disconnect = !pad.connected;
                 normalize_ds4_sample(&pad);
+                if (pad.connected && !sim_on_primary)
+                    release_ended_input(0, &pad);
                 int input_changed = have_previous_input &&
                     (pad.buttons != previous_buttons ||
                      pad.leftStick.x > previous_lx + 4 ||

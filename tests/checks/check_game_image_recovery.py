@@ -162,6 +162,10 @@ if rumble_stop:
                 'const PoorDS4GameBridgeStatus *status,uint64_t now)'
                 '{(void)status;(void)now;ds4_rumble_stops+=!routes;}\n')
 program += '#define DS4_RUMBLE_STOPS %d\n' % rumble_stop
+if 'release_ended_input(' in session:
+    program += 'static void release_ended_input(unsigned slot,ScePadData *pad){(void)slot;(void)pad;}\n'
+if 'ds4_rumble_holds_relay(' in session:
+    program += 'static int ds4_rumble_holds_relay(uint64_t now){(void)now;return 0;}\n'
 program += 'static unsigned '+session
 program += r'''
 static void setup(void){

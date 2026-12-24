@@ -56,9 +56,12 @@ static uint64_t now_ns(void){struct timespec t;clock_gettime(4,&t);return (uint6
 static char logs[64][256],screens[16][100];
 static int n_logs,n_screens;
 static void poords4_log(const char *f,...){va_list a;va_start(a,f);if(n_logs<64)vsnprintf(logs[n_logs++],256,f,a);va_end(a);}
-static void game_bridge_notify(const char *m){if(n_screens<16)snprintf(screens[n_screens++],100,"%s",m);}
+static _Atomic int test_over;
+static void game_bridge_notify(const char *m){if(strstr(m,"rumble is ready") || strstr(m,"How many vibrations in a row"))test_over=1;if(n_screens<16)snprintf(screens[n_screens++],100,"%s",m);}
 static int logged(const char *t){for(int i=0;i<n_logs;i++)if(strstr(logs[i],t))return 1;return 0;}
 static int shown(const char *t){int n=0;for(int i=0;i<n_screens;i++)n+=!!strstr(screens[i],t);return n;}
+static int over(void){return shown("rumble is ready")+shown("How many vibrations in a row");}
+static int asking(void);
 
 /* ---- the chip ---- */
 typedef struct {long at;unsigned handle,channel;uint8_t large,small,flags,control,header,mode,more,volume;int ended;} Report;
@@ -70,8 +73,9 @@ static struct {
     unsigned link;uint8_t input_id;unsigned other_link,old_link;
     const uint8_t *descriptor;int descriptor_size;
     struct usb_fs_endpoint *ep;
-    Report report[2000];int reports;             /* light bar blue: a game's values and stops */
-    Report test[2000];int tests;                 /* green: the questions and the start-up test */
+    Report report[2000];int reports;             /* a game's values and stops */
+    Report test[2000];int tests;                 /* the questions and the start-up test */
+    uint64_t usb;                                /* the console's other USB devices */
     Report *last_out;int echoes,sent;
     /* the pad's control channel, what it answers there, and on which channels
      * the console gets that and the pad's input */
@@ -96,6 +100,10 @@ static int fake_open(const char *path,int flags,...){
     else if(strcmp(path,"/dev/ugen0.2"))errno=ENOENT;
     else {chip.opens++;fd=77;memset(chip.pending,0,sizeof chip.pending);}
     pthread_mutex_unlock(&lock);return fd;
+}
+static int fake_access(const char *path,int mode){
+    unsigned bus,device;if(sscanf(path,"/dev/ugen%u.%u",&bus,&device)!=2)return access(path,mode);
+    pthread_mutex_lock(&lock);int there=(chip.usb>>(bus*12+device-1))&1;pthread_mutex_unlock(&lock);return there?0:-1;
 }
 static int fake_close(int fd){(void)fd;pthread_mutex_lock(&lock);chip.closes++;if(!chip.gone)chip.cancels+=chip.pending[0]+chip.pending[1];pthread_mutex_unlock(&lock);return 0;}
 static _Atomic int input_stopped;                /* the pad sends nothing */
@@ -136,15 +144,16 @@ static void sent(const uint8_t *p,int size){
     }
     if((p[8]!=0x52 && p[8]!=0xA2) || p[9]!=0x11 || size!=87)chip.command_writes++;
     Report r={now_ms(),handle,channel,p[16],p[15],p[12],p[10],p[8],p[11],p[13],p[30],0};
-    int test=p[18]==0x40 && !p[19];
-    if(!test && (p[18] || p[19]!=0x40))chip.command_writes++;
+    int test=asking() || !test_over;
+    /* The light bar is the console's: not set, not blinked, no colour sent. */
+    if((p[12]&~0xF0u)!=0x01 || p[17] || p[18] || p[19] || p[20] || p[21])chip.command_writes++;
     if(test && chip.tests<2000){chip.test[chip.tests]=r;chip.last_out=&chip.test[chip.tests++];}
     if(!test && chip.reports<2000){
         memcpy(chip.raw,p,87);chip.raw_size=size;chip.report[chip.reports]=r;chip.last_out=&chip.report[chip.reports++];
-        if(r.mode!=(chip.input_id==0x11 || r.flags==0xF3?0x20:0xA1))chip.wrong_mode++;
+        if(r.mode!=(chip.input_id==0x11 || r.flags==0xF1?0x20:0xA1))chip.wrong_mode++;
         if(r.header==0xA2?channel!=chip.control+1 || !(chip.deaf || (chip.code && chip.code_ps4)):channel!=chip.control || r.header!=0x52)chip.wrong_channel++;
     }
-    if(ours && channel==chip.control && r.header==0x52 && !chip.deaf)answers(chip.input_channel-1,1,r.flags==0xF3?&chip.code_ps4:&chip.code);
+    if(ours && channel==chip.control && r.header==0x52 && !chip.deaf)answers(chip.input_channel-1,1,r.flags==0xF1?&chip.code_ps4:&chip.code);
     else if(ours && channel!=chip.control && channel!=chip.control+1 && chip.rejects){uint8_t reply[]={1,1,0,0};answers(1,4,reply);}
 }
 static int fake_request(unsigned long request,void *arg){
@@ -209,14 +218,18 @@ static int fake_ioctl(int fd,unsigned long request,...){
 #define open fake_open
 #define close fake_close
 #define ioctl fake_ioctl
+#define access fake_access
 #define POORDS4_DS4_RUMBLE_TEST 1
 #include "ds4_rumble.h"
 #undef open
 #undef close
 #undef ioctl
+#undef access
+static int asking(void){return g_btw_chip.seen!=NULL;}      /* on the writer's thread */
 
 /* ---- the reader and the game ---- */
-static struct {int present;PoorDS4RumbleStatus s;long ack_at;} pad[4];
+static struct {int present,dualsense,rejects;uint8_t count;PoorDS4RumbleStatus s;long ack_at;uint64_t to;} pad[4];
+static int refusals;                             /* commands sent while one was unanswered */
 static int input_unreadable,input_constant,game_unreadable,feeding;
 static pthread_mutex_t game_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint64_t input_time;
@@ -224,19 +237,24 @@ static long ack_delay=5;
 static struct {uint64_t generation;int enabled;PoorDS4GameOutputCommand command;uint64_t published;} game[4];
 int wireless_ds4_reader_rumble_status_slot(pid_t p,intptr_t a,unsigned slot,PoorDS4RumbleStatus *out){
     (void)p;(void)a;if(!pad[slot].present)return -1;
-    if(pad[slot].s.observed<pad[slot].s.published && now_ms()>=pad[slot].ack_at)
-        pad[slot].s.observed=pad[slot].s.applied=pad[slot].s.published;
+    if(pad[slot].s.observed<pad[slot].s.published && now_ms()>=pad[slot].ack_at){
+        pad[slot].s.observed=pad[slot].s.published;
+        pad[slot].s.rejection=pad[slot].to!=pad[slot].s.epoch || pad[slot].rejects?1:pad[slot].dualsense?2:0;
+        if(!pad[slot].s.rejection)pad[slot].s.applied=pad[slot].s.published;
+    }
     *out=pad[slot].s;return 0;
 }
 int wireless_ds4_remote_reader_read_slot(pid_t p,intptr_t a,unsigned slot,void *out,uint32_t size,uint32_t *seq){
     (void)p;(void)a;ScePadData d;memset(&d,0,sizeof d);if(input_unreadable || !pad[slot].present)return -1;
     if(!input_stopped)input_time=now_ns()/1000;
-    d.connected=(uint8_t)pad[slot].s.connected;d.timestamp=input_constant?0:input_time;*seq=1;
+    d.connected=(uint8_t)pad[slot].s.connected;d.count=pad[slot].count;d.timestamp=input_constant?0:input_time;*seq=1;
     memcpy(out,&d,size<sizeof d?size:sizeof d);return 0;
 }
 int wireless_ds4_reader_rumble_submit_slot(pid_t p,intptr_t a,unsigned slot,uint8_t large,uint8_t small,const PoorDS4RumbleStatus *b,uint64_t *seq){
-    (void)p;(void)a;if(b->epoch!=pad[slot].s.epoch)return -4;
-    *seq=++pad[slot].s.published;pad[slot].ack_at=now_ms()+ack_delay;pad[slot].s.effect_active=large || small;return 0;
+    (void)p;(void)a;if(pad[slot].s.quarantined)return -1;
+    if(pad[slot].s.observed<pad[slot].s.published){refusals++;return -1;}
+    if(b->epoch!=pad[slot].s.epoch)return -4;
+    pad[slot].to=b->epoch;*seq=++pad[slot].s.published;pad[slot].ack_at=now_ms()+ack_delay;pad[slot].s.effect_active=large || small;return 0;
 }
 int wireless_ds4_game_rumble_route(pid_t p,intptr_t a,unsigned slot,uint64_t generation,const PoorDS4RumbleStatus *s,int enabled){
     (void)p;(void)a;(void)s;game[slot].generation=generation;game[slot].enabled=enabled;return 0;
@@ -245,7 +263,7 @@ int wireless_ds4_game_rumble_request(pid_t p,intptr_t a,unsigned slot,PoorDS4Gam
     (void)p;(void)a;if(game_unreadable && feeding)return -1;
     pthread_mutex_lock(&game_lock);*c=game[slot].command;*published=game[slot].published;pthread_mutex_unlock(&game_lock);return 0;
 }
-static void connect_pad(unsigned slot,int on){pad[slot].present=1;pad[slot].s.session=9;pad[slot].s.epoch++;
+static void connect_pad(unsigned slot,int on){pad[slot].present=1;pad[slot].s.session=9;pad[slot].s.epoch++;pad[slot].count++;
     pad[slot].s.connected=(uint32_t)on;pad[slot].s.effect_active=0;pad[slot].s.handle=40+(int)slot;pad[slot].s.user=1+(int)slot;}
 static void vibrate(unsigned slot,uint8_t large,uint8_t small){
     PoorDS4RumbleStatus *s=&pad[slot].s;
@@ -293,7 +311,7 @@ static void run_for(long ms){                    /* the supervisor's loop */
     for(long end=now_ms()+ms;now_ms()<end;usleep(8000)){
         long before=now_ms();
         ds4_rumble_service(99,0x1000,now_ns()/1000000);
-        if(in_game && before-tick>=33){
+        if(in_game && before-tick>=33 && !ds4_rumble_holds_relay(now_ns())){
             tick=before;
             for(int i=0;i<4;i++)poords4_game_rumble_tick(&routes[i],now_ns(),1,0);
         }
@@ -339,9 +357,8 @@ static void dump(void){
     for(int i=chip.reports>12?chip.reports-12:0;i<chip.reports;i++)fprintf(stderr," %ld link=%x %u/%u\n",chip.report[i].at%100000,chip.report[i].handle,chip.report[i].large,chip.report[i].small);
     pthread_mutex_unlock(&lock);
 }
-#define DONE "How many vibrations in a row"
 /* Reads, a pause, the search for the pad's control channel, a pause, the
- * start-up vibrations that are felt once, and a pause. */
+ * start-up vibration, once, and a pause. */
 static uint8_t pad_id=0x11;
 static int ready_with(unsigned link,int groups){
     set_link(link,pad_id,0);connect_pad(0,1);ds4_rumble_start();run_for(1500);
@@ -351,22 +368,22 @@ static int ready_with(unsigned link,int groups){
     pthread_mutex_lock(&lock);int moving=0;for(int i=0;i<chip.tests;i++)moving+=chip.test[i].large || chip.test[i].small;pthread_mutex_unlock(&lock);
     CHECK(!moving && !count() && !reading() && logged("the pad goes on after the reads"));
     int asked=writes();run_for(800);CHECK(writes()==asked && !logged("test vibration"));
-    for(int i=0;i<1000 && !shown(DONE);i++)run_for(20);
+    for(int i=0;i<1000 && !over();i++)run_for(20);
     CHECK(chip.out_ep==(chip.vendor==0x1286?0x01:0x02) && !chip.command_writes);
-    CHECK(shown(DONE)==1 && !reading() && felt()==groups);
-    CHECK(count()==1+(chip.deaf || (chip.code && chip.code_ps4)) && !last().large && !last().small && now_ms()-last().at>=1900);     /* blue again */
+    CHECK(over()==1 && !reading() && felt()==groups);
+    CHECK(!count() && !chip.test[chip.tests-1].large && now_ms()-chip.test[chip.tests-1].at>=1900);
     unsigned us=input_every*(sound_between?2:1),every=us>62500?8:us<1000?1:(us+500)/1000;
     for(int i=0;i<chip.tests;i++){
         Report *t=&chip.test[i];
         /* The pad goes on sending input as often as before. */
         CHECK(t->control==(0xC0|every) && t->handle==link && (t->large==255 || !t->large) && t->large==t->small);
-        CHECK(t->flags==3?t->more==4 && !t->volume && t->mode==(pad_id==0x11?0x20:0xA1):t->flags==0xF3 && t->more==0x44 && t->volume==0x43 && t->mode==0x20);
+        CHECK(t->flags==1?t->more==4 && !t->volume && t->mode==(pad_id==0x11?0x20:0xA1):t->flags==0xF1 && t->more==0x44 && t->volume==0x43 && t->mode==0x20);
     }
     (void)count();                   /* what was read here without the lock was read before what comes */
     return 0;
 }
-static int ready(unsigned link){return ready_with(link,123);}
-static void until_over(void){for(int i=0;i<1000 && !shown(DONE);i++)run_for(20);}
+static int ready(unsigned link){return ready_with(link,1);}
+static void until_over(void){for(int i=0;i<1000 && !over();i++)run_for(20);}
 /* The second switch: haptic audio moves the motors, by the same rules. */
 static int haptics(void){
     CHECK(!ready(0x045));CHECK(haptic_on && logged("DS4 HAPTICS strength=80%"));
@@ -382,7 +399,7 @@ static int haptics(void){
     vibrate(0,0,0);run_for(150);CHECK(last().large>120 && last().small<250);
     /* The menu in front, while the game's audio goes on behind it. */
     for(int i=0;i<4;i++)routes[i].muted=1;
-    run_for(120);CHECK(!last().large && !last().small);run_for(150);int before=count();run_for(200);CHECK(count()==before);
+    run_for(120);CHECK(!last().large && !last().small);run_for(500);int before=count();run_for(300);CHECK(count()==before);
     for(int i=0;i<4;i++){routes[i].muted=0;routes[i].resume_after=now_ns();}
     run_for(100);CHECK(last().large>120);
     /* The console's own vibration call fails: the writer does not need it. */
@@ -426,7 +443,7 @@ static int units(void){
     CHECK(btw_known_chip(0x0e8d,0x3603,0x82,0x02) && btw_known_chip(0x1286,0x2059,0x81,0x01));
     CHECK(!btw_known_chip(0x1286,0x2059,0x82,0x02) && !btw_known_chip(0x0e8d,0x3603,0x82,0x01) && !btw_known_chip(0x0e8d,0x3605,0x82,0x02) && !btw_known_chip(0,0,0x81,0x01));
     BtwMotors m={.large=100,.wrote=1000};
-    CHECK(!btw_due(&m,100,0,1049) && btw_due(&m,100,0,1050) && !btw_due(&m,105,0,1049));
+    CHECK(!btw_due(&m,100,0,1199) && btw_due(&m,100,0,1200) && !btw_due(&m,105,0,1199));
     CHECK(btw_due(&m,112,0,1016) && btw_due(&m,88,0,1016) && btw_due(&m,100,1,1016) && !btw_due(&m,0,0,1015));
     m.large=5;CHECK(btw_due(&m,0,0,1016));            /* a weak motor stops at once too */
     m.large=0;CHECK(btw_due(&m,5,0,1016) && !btw_due(&m,0,0,5000));
@@ -467,7 +484,7 @@ static int microphone(void){
     pad_id=0x13;input_every=8900;CHECK(!ready(0x001));
     CHECK(logged("other=0 id=0x13 length=207 holds=c080") && logged("interval_us=8896") && logged("interval_sent=9 mode_sent=0xa1"));
     game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90 && last().small==30);
-    vibrate(0,0,0);run_for(300);CHECK(!last().large);
+    vibrate(0,0,0);run_for(600);CHECK(!last().large);
     /* It comes back without one: the mode follows. */
     connect_pad(0,0);set_link(0,0x11,0);run_for(300);
     set_link(0x002,0x11,0);connect_pad(0,1);run_for(700);vibrate(0,80,0);run_for(150);
@@ -483,12 +500,12 @@ static int sound_apart(void){
 /* The pad's end of the channels. The number next to its input's is tried first. */
 static int control_next(void){
     chip.control=0x41;chip.input_channel=0x42;CHECK(!ready(0x045));
-    int data=0;for(int i=0;i<chip.tests;i++){CHECK(chip.test[i].channel==0x41u+(chip.test[i].header==0xA2));data+=chip.test[i].header==0xA2;}
-    CHECK(data && logged("control=0x41 answer=0 answer_ps4=0") && logged("from=0x41 echo=1 rejects=0 id=0x11 here=1 serving=0x41/0x0 mode=0x20 flags=0x03"));
+    for(int i=0;i<chip.tests;i++)CHECK(chip.test[i].channel==0x41 && chip.test[i].header==0x52);
+    CHECK(logged("control=0x41 answer=0 answer_ps4=-1") && logged("from=0x41 echo=1 rejects=0 id=0x11 here=1 serving=0x41/0x0 mode=0x20 flags=0x01"));
     game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90 && last().channel==0x41);
     /* Another number after a reconnect. */
     connect_pad(0,0);run_for(300);set_int((int*)&chip.control,0x43);connect_pad(0,1);run_for(1500);
-    vibrate(0,80,0);run_for(150);CHECK(last().large==80 && last().channel==0x43 && shown(DONE)==1);
+    vibrate(0,80,0);run_for(150);CHECK(last().large==80 && last().channel==0x43 && over()==1);
     ds4_rumble_stop();CHECK(!last().large && last().channel==0x43);return 0;
 }
 /* The console's number was counted on, the pad's was not. */
@@ -504,13 +521,13 @@ static int control_far(void){
 }
 /* It refuses the short form and takes the PS4's. */
 static int control_refuses(void){
-    chip.code=4;CHECK(!ready(0x045));CHECK(logged("answer=4 answer_ps4=0") && logged("flags=0xf3"));
-    game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90 && last().flags==0xF3 && last().volume==0x43);
+    chip.code=4;CHECK(!ready(0x045));CHECK(logged("answer=4 answer_ps4=0") && logged("flags=0xf1"));
+    game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90 && last().flags==0xF1 && last().volume==0x43);
     ds4_rumble_stop();return 0;
 }
 /* It refuses both: it gets the values on its input channel as well. */
 static int control_refuses_both(void){
-    chip.code=chip.code_ps4=4;CHECK(!ready_with(0x045,123));
+    chip.code=chip.code_ps4=4;CHECK(!ready(0x045));
     CHECK(logged("answer=4 answer_ps4=4") && logged("serving=0x40/0x41"));
     game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);
     int n=copy_reports(),data=0,set=0;for(int i=0;i<n;i++){data+=seen[i].large==90 && seen[i].header==0xA2;set+=seen[i].large==90 && seen[i].header==0x52;}
@@ -520,9 +537,9 @@ static int control_refuses_both(void){
 static int silent_while_asked(void){
     CHECK(!ready(0x045));connect_pad(0,0);run_for(300);set_int((int*)&chip.control,0x43);set_int(&chip.deaf,1);
     int before=writes();connect_pad(0,1);while(writes()<before+2)run_for(4);
-    /* The chip shows it before the supervisor knows. */
-    input_stopped=1;run_for(320);before=writes();run_for(800);CHECK(writes()==before && logged("control=0x0") && logged("here=0"));
-    set_int(&chip.deaf,0);input_stopped=0;run_for(5000);CHECK(logged("look=2") && logged("control=0x43"));
+    /* The chip shows it, the supervisor does not know. */
+    input_unreadable=1;input_stopped=1;run_for(320);before=writes();run_for(500);CHECK(writes()==before && logged("control=0x0") && logged("here=0"));
+    set_int(&chip.deaf,0);input_stopped=0;input_unreadable=0;run_for(5000);CHECK(logged("look=2") && logged("control=0x43"));
     vibrate(0,80,0);game_begins(1);run_for(50);vibrate(0,90,0);run_for(150);CHECK(last().large==90 && last().channel==0x43);
     ds4_rumble_stop();return 0;
 }
@@ -567,6 +584,9 @@ static int control_silent(void){
     CHECK(logged("control=0x0 answer=-1 answer_ps4=-1 answers=0") && logged("echo=0") && logged("serving=0x41/0x42") && logged("groups=4") && chip.echoes==3);
     int data=0;for(int i=0;i<chip.tests;i++)data+=chip.test[i].header==0xA2 && chip.test[i].channel==0x42 && chip.test[i].large;
     CHECK(data>=4);
+    /* The four groups are apart, or nobody could count them. */
+    int gaps=0;for(int i=1;i<chip.tests;i++)gaps+=chip.test[i].large && !chip.test[i-1].large && chip.test[i].channel!=chip.test[i-1].channel-1 && chip.test[i].at-chip.test[i-1].at>=900;
+    CHECK(gaps>=3);
     game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90);ds4_rumble_stop();return 0;
 }
 /* The pad's input ends while it is asked: no vibration, nothing more. */
@@ -586,14 +606,14 @@ static int normal(void){
     game_begins(1);run_for(100);
     /* A short pulse, as a game sends for a shot. */
     vibrate(0,50,0);run_for(100);
-    CHECK(last().large==50 && last().small==0 && last().handle==0x045 && last().flags==3);
-    vibrate(0,0,0);run_for(300);CHECK(!last().large);
+    CHECK(last().large==50 && last().small==0 && last().handle==0x045 && last().flags==1);
+    vibrate(0,0,0);run_for(600);CHECK(!last().large);
     int stops=0;for(int i=chip.reports-1;i>=0 && !chip.report[i].large && !chip.report[i].small;i--)stops++;
     CHECK(stops==3);
     /* A game sets a value once and leaves it: it lasts, at a modest rate. */
     vibrate(0,120,80);before=count();long t=now_ms();run_for(1000);
-    CHECK(last().large==120 && last().small==80 && now_ms()-last().at<=80);
-    CHECK(count()-before>=10 && (count()-before)*1000/(now_ms()-t)<=21);
+    CHECK(last().large==120 && last().small==80 && now_ms()-last().at<=230);
+    CHECK(count()-before>=4 && (count()-before)*1000/(now_ms()-t)<=6);
     for(int i=before;i<chip.reports;i++)CHECK(chip.report[i].large==120);
     /* The menu in front. */
     for(int i=0;i<4;i++)routes[i].muted=1;
@@ -614,12 +634,12 @@ static int normal(void){
     CHECK(logged("session vibrations=") && logged("strongest=120/80") && logged("slowest_us="));
     /* The pad reconnects on another link: found again, no second start-up vibration. */
     pad[0].s.connected=0;pad[0].s.epoch++;run_for(300);
-    set_link(0x046,0x11,0);connect_pad(0,1);before=count();run_for(700);
+    set_link(0x046,0x11,0);connect_pad(0,1);before=count();run_for(1300);
     CHECK(count()==before+3 && !last().large && !reading());            /* only stops */
     game_begins(1);run_for(50);vibrate(0,60,10);run_for(100);
-    CHECK(last().handle==0x046 && last().large==60 && last().small==10 && shown(DONE)==1);
+    CHECK(last().handle==0x046 && last().large==60 && last().small==10 && over()==1);
     /* So short a break that nobody saw the pad gone: only its epoch tells. */
-    set_link(0x048,0x11,0);connect_pad(0,1);run_for(700);
+    set_link(0x048,0x11,0);connect_pad(0,1);pad[0].count--;run_for(700);
     vibrate(0,70,0);run_for(150);CHECK(last().handle==0x048 && last().large==70);
     CHECK(chip.opens==1 && !chip.command_writes);
     /* Quit with a motor turning: stopped, delivered, closed. */
@@ -677,7 +697,7 @@ static int pulses(void){
         CHECK(seen[k].at-start>=30 && seen[k].at-start<=80);
     }
     /* Not one from before the menu closed, and not one that is too old. */
-    routes[0].muted=1;run_for(60);pulse(0,150,0,1);vibrate(0,120,0);run_for(60);
+    routes[0].muted=1;run_for(600);pulse(0,150,0,1);vibrate(0,120,0);run_for(60);
     int before=count();routes[0].muted=0;routes[0].resume_after=now_ns();run_for(200);
     CHECK(count()==before);
     /* It began before the menu closed and ended after. */
@@ -692,9 +712,9 @@ static int pulses(void){
     long stopped=0;for(int i=n-1;i>=0 && !seen[i].large;i--)stopped=seen[i].at;
     CHECK(stopped>=ended && stopped<=ended+32);      /* a repeated pulse would take 40 ms more */
     /* From a call that was under way while the route was renewed. */
-    before=count();game[0].generation--;vibrate(0,120,0);run_for(60);CHECK(count()==before && routes[0].enabled);
+    run_for(500);before=count();game[0].generation--;vibrate(0,120,0);run_for(60);CHECK(count()==before && routes[0].enabled);
     game[0].generation++;vibrate(0,110,0);run_for(60);CHECK(last().large==110);
-    vibrate(0,0,0);run_for(200);
+    vibrate(0,0,0);run_for(600);
     /* An old one. The relay would refuse it as well and end the route, so it is
      * told that it has seen this one: the test is about the writer's side. */
     before=count();routes[0].resume_after=0;
@@ -708,6 +728,106 @@ static int unreadable(void){
     game_unreadable=1;run_for(120);CHECK(last().large==100);run_for(300);CHECK(!last().large);
     ds4_rumble_stop();return 0;
 }
+/* What happened on the console in the fourth test: the pad's input ends in the
+ * middle of a shot, the system goes on giving its last sample, and then the
+ * player takes a DualSense. It shows up in the same place. */
+static int dualsense(int busy){
+    CHECK(!ready(0x045));game_begins(1);run_for(100);CHECK(!ds4_rumble_input_ended(0));
+    vibrate(0,90,30);run_for(150);CHECK(last().large==90);
+    input_stopped=1;run_for(150);CHECK(!ds4_rumble_input_ended(0));
+    run_for(250);CHECK(ds4_rumble_input_ended(0) && !ds4_rumble_input_ended(1) && !reading() && logged("silent pad: written="));
+    vibrate(0,0,0);run_for(100);
+    set_link(0,0x11,0);pad[0].dualsense=1;connect_pad(0,1);input_stopped=0;
+    int before=writes();pthread_mutex_lock(&lock);int reads=chip.reads_started;pthread_mutex_unlock(&lock);
+    for(int i=0;i<60;i++){if(busy)vibrate(0,0,0);run_for(40);}
+    pthread_mutex_lock(&lock);int same=chip.reads_started==reads;pthread_mutex_unlock(&lock);
+    CHECK(same && !reading() && writes()==before && logged("connection=2 is another controller") && !ds4_rumble_input_ended(0));
+    /* And back: nothing of the pad's first packets is taken before it is there. */
+    pad[0].dualsense=0;set_link(0x046,0x11,0);connect_pad(0,1);
+    for(int i=0;i<40;i++){if(busy)vibrate(0,0,0);run_for(30);}
+    CHECK(logged("connection=3 is a DualShock 4") && logged("look=1 link=0x046"));
+    CHECK(routes[0].enabled && !routes[0].failed && !refusals && !g_ds4_rumble.route_failed);
+    vibrate(0,80,0);run_for(150);CHECK(last().large==80 && last().handle==0x046);
+    ds4_rumble_stop();CHECK(chip.closes==1);return 0;
+}
+static int dualsense_joins(void){return dualsense(0);}
+/* The same with a game that sends all the time, as GTA 6 does: the relay is
+ * nearly always waiting for an answer. A command to the DualSense would be
+ * refused, and end its route for the session. */
+static int dualsense_busy(void){return dualsense(1);}
+/* Only a DualSense: the chip is not even opened. */
+static int dualsense_only(void){
+    pad[0].dualsense=1;connect_pad(0,1);ds4_rumble_start();run_for(1500);game_begins(1);run_for(1500);
+    CHECK(!chip.opens && !writes() && logged("connection=1 is another controller") && !refusals && pad[0].s.published==1);
+    /* The reader takes no commands any more: not known, so nothing is done. */
+    pad[0].dualsense=0;pad[0].s.quarantined=1;connect_pad(0,1);run_for(1000);
+    CHECK(!chip.opens && logged("connection=2 is not known") && pad[0].s.published==1 && !ds4_rumble_holds_relay(now_ns()));
+    /* It rejects them all without having looked at the pad: asked now and then. */
+    pad[0].s.quarantined=0;pad[0].rejects=1;connect_pad(0,1);run_for(1500);
+    CHECK(!chip.opens && !logged("connection=3 is") && pad[0].s.published>=4 && pad[0].s.published<=8);
+    ds4_rumble_stop();return 0;
+}
+/* A command for the DualShock 4 is under way when the DualSense takes its
+ * place. Its rejection says nothing about the pad. */
+static int late_answer(void){
+    CHECK(!ready(0x045));game_begins(1);run_for(100);ack_delay=400;vibrate(0,90,0);run_for(60);CHECK(routes[0].pending);
+    set_link(0,0x11,0);pad[0].dualsense=1;connect_pad(0,1);run_for(300);int before=writes();CHECK(!logged("connection=2 is"));
+    ack_delay=5;run_for(900);
+    CHECK(writes()==before && !reading() && !logged("connection=2 is a D") && logged("connection=2 is another"));
+    ds4_rumble_stop();return 0;
+}
+/* The question about the kind of pad and the relay's commands do not get into
+ * each other's way, and a reader that does not answer holds nothing up. */
+static int question(void){
+    CHECK(!ready(0x045));game_begins(1);run_for(100);ack_delay=120;
+    for(int i=0;i<8;i++){
+        connect_pad(0,1);pad[0].s.rejection=0;
+        for(int k=0;k<12+i;k++){run_for(25);vibrate(0,(uint8_t)(k&1?50:0),0);}
+        run_for(400);CHECK(!refusals && !routes[0].failed && routes[0].enabled && g_ds4_rumble.kind==DS4_RUMBLE_KNOWN);
+    }
+    vibrate(0,0,0);run_for(400);ack_delay=100000;connect_pad(0,1);run_for(150);
+    int held=0;for(int i=0;i<60;i++){held+=ds4_rumble_holds_relay(now_ns());run_for(8);}
+    CHECK(held && held<40 && !ds4_rumble_holds_relay(now_ns()) && g_ds4_rumble.kind==DS4_RUMBLE_UNKNOWN);ds4_rumble_stop();return 0;
+}
+/* A USB headset is plugged in while a motor turns. The motor stops at once, and
+ * nothing more is written until the console has settled. Then the pad's audio
+ * mode is another one, and it is kept. */
+static int usb_headset(void){
+    CHECK(!ready(0x045));game_begins(1);run_for(100);vibrate(0,90,30);run_for(150);CHECK(last().large==90);
+    pthread_mutex_lock(&lock);chip.usb|=UINT64_C(1)<<14;pthread_mutex_unlock(&lock);
+    run_for(150);CHECK(!last().large && logged("USB devices changed 0x0 to 0x4000"));
+    pthread_mutex_lock(&lock);int reads=chip.reads_started;pthread_mutex_unlock(&lock);
+    int before=writes();set_link(0x045,0x13,0);for(int i=0;i<8;i++){vibrate(0,(uint8_t)(90+i*20),0);run_for(200);}
+    pthread_mutex_lock(&lock);int same=chip.reads_started==reads;pthread_mutex_unlock(&lock);
+    CHECK(writes()==before && same && !reading());
+    vibrate(0,100,0);run_for(1000);CHECK(last().large==100 && last().mode==0xA1 && logged("mode_sent=0xa1") && over()==1);
+    /* Out again while nothing turns: not a word, and it is asked again later. */
+    vibrate(0,0,0);run_for(800);before=writes();
+    pthread_mutex_lock(&lock);chip.usb=0;pthread_mutex_unlock(&lock);run_for(300);set_link(0x045,0x11,0);run_for(1400);
+    CHECK(writes()==before && logged("USB devices changed 0x4000 to 0x0"));
+    run_for(900);vibrate(0,70,0);run_for(150);CHECK(last().large==70 && last().mode==0x20);
+    ds4_rumble_stop();return 0;
+}
+/* The pad's input ends with it: no read is left waiting for its next packet. */
+static int usb_headset_dies(void){
+    CHECK(!ready(0x045));game_begins(1);run_for(100);vibrate(0,90,30);run_for(150);CHECK(last().large==90);
+    input_stopped=1;pthread_mutex_lock(&lock);chip.usb|=UINT64_C(1)<<14;pthread_mutex_unlock(&lock);
+    run_for(400);CHECK(!reading() && ds4_rumble_input_ended(0));int before=writes();
+    run_for(3000);CHECK(writes()==before && !reading());
+    input_stopped=0;set_link(0x046,0x11,0);connect_pad(0,1);run_for(1500);vibrate(0,80,0);run_for(150);
+    CHECK(last().large==80 && last().handle==0x046);ds4_rumble_stop();return 0;
+}
+/* The console changes the pad's audio mode by itself. After a rest it is read
+ * before the first report. */
+static int mode_follows(void){
+    CHECK(!ready(0x045));game_begins(1);run_for(100);vibrate(0,90,0);run_for(150);vibrate(0,0,0);run_for(3700);
+    int before=writes(),reads=chip.reads_started;vibrate(0,60,0);run_for(100);
+    CHECK(last().large==60 && writes()==before+1 && chip.reads_started>reads && chip.reads_started<=reads+3);     /* the same: at once */
+    vibrate(0,0,0);run_for(700);reads=chip.reads_started;vibrate(0,60,0);run_for(100);CHECK(last().large==60 && chip.reads_started==reads);
+    vibrate(0,0,0);run_for(3700);set_link(0x045,0x13,0);
+    vibrate(0,60,0);run_for(800);CHECK(last().large==60 && last().mode==0xA1 && logged("mode_sent=0xa1"));
+    ds4_rumble_stop();return 0;
+}
 static int off(void){
     set_link(0x045,0x11,0);connect_pad(0,1);ds4_rumble_start();game_begins(1);vibrate(0,200,200);run_for(300);
     CHECK(!g_btw.started && !chip.opens && !writes() && logged("DS4 RUMBLE off"));
@@ -719,7 +839,7 @@ static int two(void){
     CHECK(!chip.opens && logged("pads=2 serving slot=-1"));
     connect_pad(0,0);set_link(0x047,0x11,0);until_over();
     pad[1].s.epoch=pad[0].s.epoch+1;run_for(1500);    /* the same numbers as the other pad has below */
-    CHECK(shown(DONE)==1 && last().handle==0x047);
+    CHECK(over()==1 && last().handle==0x047);
     /* The other one returns: only the pad that is known gets reports. */
     set_link(0x045,0x11,0x047);connect_pad(0,1);run_for(400);
     game_begins(3);run_for(50);int before=count();
@@ -762,7 +882,7 @@ static int dropped(void){
     set_link(0x046,0x11,0);input_stopped=0;run_for(700);
     CHECK(logged("look=1 link=0x046") && count()==before+3 && !last().large);
     for(int i=before;i<chip.reports;i++)CHECK(chip.report[i].handle==0x046);
-    vibrate(0,110,0);run_for(150);CHECK(last().large==110 && last().handle==0x046 && shown(DONE)==1);
+    vibrate(0,110,0);run_for(150);CHECK(last().large==110 && last().handle==0x046 && over()==1);
     /* Gone for good. Shutdown writes nothing to it either. */
     input_stopped=1;run_for(300);before=count();ds4_rumble_stop();
     CHECK(count()==before && chip.closes==1);return 0;
@@ -777,7 +897,7 @@ static int reader_hangs(void){
 /* Samples without a usable time must not silence the writer. */
 static int no_time(void){
     input_constant=1;CHECK(!ready(0x045));game_begins(1);run_for(300);vibrate(0,100,0);run_for(500);
-    CHECK(last().large==100 && now_ms()-last().at<100);ds4_rumble_stop();CHECK(!last().large);return 0;
+    CHECK(last().large==100 && now_ms()-last().at<250);ds4_rumble_stop();CHECK(!last().large);return 0;
 }
 /* Nothing comes in: the one read stays pending and is not cancelled. What it
  * brings in the end is old and must not be taken for the pad's link. */
@@ -785,7 +905,7 @@ static int silent(void){
     connect_pad(0,1);ds4_rumble_start();run_for(1200);
     CHECK(chip.reads_started==1 && reading() && !g_btw.done && logged("look=1") && logged("pending=1") && !writes());
     pthread_mutex_lock(&lock);chip.old_link=0x099;pthread_mutex_unlock(&lock);
-    set_link(0x045,0x11,0);until_over();CHECK(shown(DONE)==1 && last().handle==0x045 && logged("look=2") && !logged("mixed=1"));
+    set_link(0x045,0x11,0);until_over();CHECK(over()==1 && chip.test[0].handle==0x045 && logged("look=2") && !logged("mixed=1"));
     ds4_rumble_stop();CHECK(chip.closes==1);return 0;
 }
 /* The end comes while the read is still pending: the chip is left open. */
@@ -808,13 +928,13 @@ static int dies_after_reads(void){
     input_stopped=1;run_for(3000);
     CHECK(!writes() && g_btw.done && chip.closes==1 && shown("rumble is off")==1 && logged("ended after the chip was read written=0"));
     input_stopped=0;connect_pad(0,1);game_begins(1);vibrate(0,200,0);run_for(3500);
-    CHECK(!writes() && chip.opens==1 && !shown(DONE));ds4_rumble_stop();return 0;
+    CHECK(!writes() && chip.opens==1 && !over());ds4_rumble_stop();return 0;
 }
 static int dies_after_test(void){
     set_link(0x045,0x11,0);connect_pad(0,1);ds4_rumble_start();
     while(!felt())run_for(8);
     input_stopped=1;run_for(1500);int before=writes();run_for(2500);
-    CHECK(writes()==before && !count() && g_btw.done && shown("rumble is off")==1 && logged("ended after test reports") && !shown(DONE));
+    CHECK(writes()==before && !count() && g_btw.done && shown("rumble is off")==1 && logged("ended after test reports") && !over());
     ds4_rumble_stop();return 0;
 }
 /* The pad is switched off during the test: not a word to the old link. */
@@ -827,8 +947,8 @@ static int leaves_in_test(void){
 /* The chip of the first console. */
 static int marvell_chip(void){
     chip.descriptor=marvell;chip.descriptor_size=sizeof marvell;chip.vendor=0x1286;chip.product=0x2059;chip.control=0x41;chip.input_channel=0x42;
-    CHECK(!ready(0x001));CHECK(logged("0.2=1286:2059/81/01\n") && last().handle==1);
-    game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90 && last().small==30);
+    CHECK(!ready(0x001));CHECK(logged("0.2=1286:2059/81/01\n"));
+    game_begins(1);run_for(50);vibrate(0,90,30);run_for(100);CHECK(last().large==90 && last().small==30 && last().handle==1);
     ds4_rumble_stop();CHECK(chip.closes==1);return 0;
 }
 /* Any other chip: its descriptors are read and nothing else. */
@@ -863,7 +983,7 @@ static int refused(void){
 static int gone(void){
     CHECK(!ready(0x045));game_begins(1);run_for(50);set_int(&chip.gone,1);
     vibrate(0,100,0);run_for(400);
-    CHECK(g_btw.done && chip.closes==1 && chip.opens==1 && logged("dead=1"));
+    CHECK(g_btw.done && chip.closes==1 && chip.opens==1 && shown("rumble stopped")==1);
     int before=chip.opens;run_for(500);CHECK(chip.opens==before);ds4_rumble_stop();return 0;
 }
 static int no_acl(void){
@@ -877,7 +997,7 @@ static int denied(void){
     CHECK(g_btw.done && !chip.opens && logged("0.2=1") && shown("not available")==1);ds4_rumble_stop();return 0;
 }
 int main(int argc,char **argv){
-    static const struct {const char *name;int (*run)(void);} all[]={{"normal",normal},{"off",off},{"two",two},{"mixed",mixed},
+    static const struct {const char *name;int (*run)(void);} all[]={{"normal",normal},{"dualsense_joins",dualsense_joins},{"dualsense_busy",dualsense_busy},{"dualsense_only",dualsense_only},{"late_answer",late_answer},{"question",question},{"usb_headset",usb_headset},{"usb_headset_dies",usb_headset_dies},{"mode_follows",mode_follows},{"off",off},{"two",two},{"mixed",mixed},
         {"quick",quick},{"pulses",pulses},{"unreadable",unreadable},{"haptics",haptics},{"haptics_off",haptics_off},{"units",units},{"control_next",control_next},{"control_apart",control_apart},{"control_far",control_far},{"control_refuses",control_refuses},{"control_refuses_both",control_refuses_both},{"silent_while_asked",silent_while_asked},{"control_silent",control_silent},{"dies_while_asked",dies_while_asked},{"dies_after_asking",dies_after_asking},{"leaves_while_asked",leaves_while_asked},{"answer_packets",answer_packets},{"lengths",lengths},{"microphone",microphone},{"sound_apart",sound_apart},{"interval_1",interval_1},{"interval_16",interval_16},{"interval_gaps",interval_gaps},{"interval_long",interval_long},
         {"other_pad",other_pad},{"minimal",minimal},{"wrong_size",wrong_size},{"dropped",dropped},{"reader_hangs",reader_hangs},{"no_time",no_time},{"silent",silent},{"silent_end",silent_end},{"silent_look",silent_look},
         {"dies_after_reads",dies_after_reads},{"dies_after_test",dies_after_test},{"leaves_in_test",leaves_in_test},{"marvell_chip",marvell_chip},{"unknown_chip",unknown_chip},

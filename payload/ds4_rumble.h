@@ -29,6 +29,11 @@
 #define DS4_RUMBLE_KEEP_NS  UINT64_C(250000000)     /* a value lasts so long when it cannot be read */
 #define DS4_RUMBLE_HUNG_NS  UINT64_C(750000000)     /* the reader owes the relay an answer */
 
+/* Whether the served connection is a DualShock 4 at all. When a player goes on
+ * with a DualSense, the reader's handle for that player shows it in the same
+ * place. The reader compares before it carries out a command. */
+enum { DS4_RUMBLE_REFUSED = -2, DS4_RUMBLE_OTHER, DS4_RUMBLE_UNKNOWN, DS4_RUMBLE_KNOWN };
+
 /* The DualShock 4 connection served by the writer. The writer can only tell
  * the pad's link by its input, so a connection is taken up only while it is
  * the only one. It is kept when another DualShock 4 joins later. */
@@ -36,12 +41,18 @@ typedef struct {
     int on, slot;               /* reader slot, -1: none */
     uint64_t session, epoch;
     uint32_t pad, last;         /* its number for the writer, and the last one given */
+    int kind;                   /* DS4_RUMBLE_KNOWN: a DualShock 4 */
+    uint64_t answered;          /* the last command looked at for that */
+    int asked;                  /* one was sent here, */
+    uint64_t ask_at;            /* and when to send the next */
+    int session_on, relay_busy; /* a game's relay sends commands too, and waits for an answer */
     unsigned connected;
     uint64_t next_check;
     pid_t reader_pid;
     intptr_t reader_args;
     uint64_t input, input_at;   /* the time stamp of its last sample, and when it changed */
     unsigned inputs;            /* how often that was seen, 2 at most */
+    uint8_t count;              /* its connection count: the reader's epoch follows it */
     int silent;
     /* the game's vibration request */
     uint64_t generation, seen;  /* the last one looked at */
@@ -76,6 +87,9 @@ ds4_rumble_choose(Ds4Rumble *r, const PoorDS4RumbleStatus source[POORDS4_MAX_SLO
     if (r->slot >= 0 && (mask & (1u << r->slot)) &&
         source[r->slot].session == r->session && source[r->slot].epoch == r->epoch)
         return 0;
+    r->kind = DS4_RUMBLE_UNKNOWN;
+    r->asked = 0;
+    r->ask_at = 0;
     if (r->connected != 1) {
         int had = r->slot >= 0;
         r->slot = -1;
@@ -85,6 +99,7 @@ ds4_rumble_choose(Ds4Rumble *r, const PoorDS4RumbleStatus source[POORDS4_MAX_SLO
     r->slot = only;
     r->session = source[only].session;
     r->epoch = source[only].epoch;
+    r->answered = source[only].observed;
     r->inputs = 0;
     r->silent = 0;
     if (++r->last == 0)
@@ -111,6 +126,20 @@ ds4_rumble_input(Ds4Rumble *r, uint64_t stamp, uint64_t now)
     }
     r->silent = r->inputs >= 2 && quiet >= DS4_RUMBLE_SILENT_MS;
     return 0;
+}
+
+/* What the reader said about the commands since the pad was taken up. */
+static void
+ds4_rumble_kind(Ds4Rumble *r, const PoorDS4RumbleStatus *source)
+{
+    if (source->observed > r->answered) {
+        r->answered = source->observed;
+        r->asked = 0;
+        r->kind = source->rejection == 2 ? DS4_RUMBLE_OTHER :
+                  source->rejection ? DS4_RUMBLE_UNKNOWN : DS4_RUMBLE_KNOWN;
+    }
+    if (r->kind == DS4_RUMBLE_UNKNOWN && source->quarantined)
+        r->kind = DS4_RUMBLE_REFUSED;   /* it takes none any more */
 }
 
 /* The relay's route for the served pad while it may move its motors. */
@@ -306,8 +335,10 @@ ds4_rumble_listen(Ds4Rumble *r, uint64_t now)
     if (r->slot < 0 || wireless_ds4_remote_reader_read_slot(r->reader_pid, r->reader_args,
             (unsigned)r->slot, &pad, sizeof pad, &seq) != 0)
         return;
-    int before = r->silent;
-    if (ds4_rumble_input(r, pad.timestamp, now)) {
+    int before = r->silent, other = r->inputs && pad.count != r->count;
+    r->count = pad.count;
+    /* Another connection: the old link may be gone, not a word to it. */
+    if (ds4_rumble_input(r, pad.timestamp, now) || other) {
         r->slot = -1;           /* taken up again at the next check */
         r->pad = 0;
         r->next_check = 0;
@@ -318,6 +349,51 @@ ds4_rumble_listen(Ds4Rumble *r, uint64_t now)
             ds4_bt_writer_silent(r->silent);
         poords4_log("[PoorDS4] DS4 RUMBLE pad input %s\n", r->silent ? "stopped" : "back");
     }
+}
+
+/* Finds out what kind of pad is served, and only then gives it to the writer:
+ * a look at the Bluetooth chip for a pad that is not there leaves a read
+ * waiting, and that takes the first packet of the next one that connects. The
+ * answer to a command of the game's relay tells it too. Without one a command
+ * is sent here. */
+static void
+ds4_rumble_identify(Ds4Rumble *r, uint64_t now)
+{
+    PoorDS4RumbleStatus source;
+    if (r->slot < 0 || r->kind != DS4_RUMBLE_UNKNOWN ||
+        wireless_ds4_reader_rumble_status_slot(r->reader_pid, r->reader_args, (unsigned)r->slot, &source) != 0 ||
+        source.session != r->session || source.epoch != r->epoch)
+        return;
+    ds4_rumble_kind(r, &source);
+    if (r->kind == DS4_RUMBLE_UNKNOWN) {
+        if (now < r->ask_at || r->relay_busy || source.observed < source.published)
+            return;
+        uint64_t sequence;
+        r->ask_at = now + DS4_RUMBLE_CHECK_MS;
+        r->asked = wireless_ds4_reader_rumble_submit_slot(r->reader_pid, r->reader_args, (unsigned)r->slot, 0, 0,
+                                                          &source, &sequence) == 0;
+        return;
+    }
+    poords4_log("[PoorDS4] DS4 RUMBLE connection=%u is %s\n", r->pad,
+                r->kind == DS4_RUMBLE_KNOWN ? "a DualShock 4" :
+                r->kind == DS4_RUMBLE_OTHER ? "another controller: rumble waits" :
+                "not known, the reader takes no commands: rumble waits");
+    if (r->kind == DS4_RUMBLE_KNOWN) {
+        ds4_bt_writer_silent(r->silent);
+        ds4_bt_writer_pad(r->pad);
+    }
+}
+
+/* Whether the relay should hold back: until that command is answered, and while
+ * the pad is no DualShock 4. It takes the refusal of its own command for a
+ * failure, and vibration would be over for the session when the DualShock 4 is
+ * back. The served pad is the only one, or has been one all along. */
+static int
+ds4_rumble_holds_relay(uint64_t now)
+{
+    const Ds4Rumble *r = &g_ds4_rumble;
+    return r->on && r->slot >= 0 && (r->kind == DS4_RUMBLE_OTHER ||
+        (r->kind == DS4_RUMBLE_UNKNOWN && r->asked && now / UINT64_C(1000000) < r->ask_at));
 }
 
 /* From every wait of the supervisor. */
@@ -344,12 +420,11 @@ ds4_rumble_service(pid_t reader_pid, intptr_t reader_args, uint64_t now)
     }
     unsigned before = r->connected;
     int changed = ds4_rumble_choose(r, source, mask);
-    if (changed) {
-        if (r->pad)
-            ds4_bt_writer_silent(0);
-        ds4_bt_writer_pad(r->pad);
-    }
+    if (changed)
+        ds4_bt_writer_pad(0);
     ds4_rumble_listen(r, now);
+    if (!r->session_on)
+        ds4_rumble_identify(r, now);
     if (changed || before != r->connected)
         poords4_log("[PoorDS4] DS4 RUMBLE pads=%u serving slot=%d connection=%u\n",
                     r->connected, r->slot, r->pad);
@@ -374,6 +449,12 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, const PoorDS4GameBridgeSta
         return;
     uint64_t began = ds4_rumble_us();
     ds4_rumble_listen(r, now / UINT64_C(1000000));
+    r->session_on = routes != NULL;
+    r->relay_busy = 0;
+    for (unsigned i = 0; routes && i < POORDS4_MAX_SLOTS; ++i)
+        r->relay_busy |= routes[i].pending && (int)routes[i].source_slot == r->slot;
+    if (routes)
+        ds4_rumble_identify(r, now / UINT64_C(1000000));
     const PoorDS4GameRumbleRelay *route = ds4_rumble_route(r, routes, now);
     PoorDS4GameOutputCommand command = {0};
     uint64_t published = 0;
@@ -413,6 +494,15 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, const PoorDS4GameBridgeSta
         r->route_failed = 0;
         r->top_large = r->top_small = 0;
     }
+}
+
+/* Whether this reader slot's DualShock 4 has stopped sending input. The system
+ * goes on giving its last sample for many seconds, with whatever was held. */
+static int
+ds4_rumble_input_ended(unsigned slot)
+{
+    const Ds4Rumble *r = &g_ds4_rumble;
+    return r->on && r->slot == (int)slot && r->kind == DS4_RUMBLE_KNOWN && r->silent;
 }
 
 /* As soon as the supervisor knows that it must end. Never waits. */
