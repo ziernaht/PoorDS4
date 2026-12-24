@@ -6,6 +6,10 @@
   DS4 over the console's Bluetooth link. Enabled by an empty
   `/data/poords4/ds4-rumble`. See [usage](docs/USAGE.md#experimental-bluetooth-rumble)
   for the risks. Not yet tested on a console.
+- Experimental, off by default: turn a game's DualSense haptic audio into the
+  DS4's two motor speeds. Enabled by `/data/poords4/ds4-haptics` in addition to
+  the file above. See [usage](docs/USAGE.md#experimental-haptics). Not yet
+  tested on a console.
 
 ## v0.3.0
 

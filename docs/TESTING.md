@@ -30,6 +30,11 @@ transfers. It covers the following behavior.
   detection, two pads, reconnects, pads that drop off, a stuck reader, stuck or
   missing hardware, motors stopped on menus, session end and shutdown, the
   pad's own input interval kept, short pulses, and the time to the first report.
+- Optional haptics against a modeled game whose blocks end at a page that cannot
+  be read: arguments passed on, block lengths of 256 to 2048 frames, games that
+  send with gaps, audio in another format, hits, sides, and the end of an
+  effect. `check_ds4_haptics.py --elf payload/PoorDS4.elf` runs the machine
+  code of a built payload instead of a host build of the hook.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.
 - Reset rearming, stale supervisor identities and malformed development settings.
 - Partial setup failures, ownership changes and interrupted report replacement.

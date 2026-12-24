@@ -148,7 +148,7 @@ static int scan(int allow,uint32_t *count,GameBridgeImportHook *hooks){return ga
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"line %d: %s\n",__LINE__,#x);return 1;}}while(0)
 '''+body
     count = int(re.search(r'#define POORDS4_GAME_BRIDGE_API_COUNT (\d+)u', source).group(1))
-    if count not in (11, 12):
+    if count not in (11, 12, 13):
         raise ValueError('Import fixture needs explicit names for this API count')
     program = program.replace('#define POORDS4_GAME_BRIDGE_API_COUNT 11u',
                               f'#define POORDS4_GAME_BRIDGE_API_COUNT {count}u')
@@ -158,8 +158,15 @@ static int scan(int allow,uint32_t *count,GameBridgeImportHook *hooks){return ga
     program = program.replace('static void nid_encode(const char *name,char *out){',
                               'static void nid_encode(const char *name,char *out){\n'
                               '    if(!strcmp(name,"scePadDeviceClassGetExtendedInformation"))'
-                              '{strcpy(out,"AcslpN1jHR8");return;}')
-    if count == 12:
+                              '{strcpy(out,"AcslpN1jHR8");return;}\n'
+                              '    if(!strcmp(name,"sceAudioOut2PortSetAttributes"))'
+                              '{strcpy(out,"8XTArSPyWHk");return;}')
+    if count >= 12:
         program = program.replace('"scePadSetTriggerEffect"};',
-                                  '"scePadSetTriggerEffect","scePadDeviceClassGetExtendedInformation"};')
+                                  '"scePadSetTriggerEffect","scePadDeviceClassGetExtendedInformation"'
+                                  + (',"sceAudioOut2PortSetAttributes"' if count == 13 else '') + '};')
+    # Kind 12 is the optional haptic audio import, not one of the pad's.
+    program = program.replace(f'#define POORDS4_GAME_BRIDGE_API_COUNT {count}u',
+                              f'#define POORDS4_GAME_BRIDGE_API_COUNT {count}u\n'
+                              '#define POORDS4_GAME_BRIDGE_PAD_API_COUNT 12u')
     return program

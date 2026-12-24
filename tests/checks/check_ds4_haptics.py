@@ -1,0 +1,475 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Optional DualShock 4 haptics: game audio -> hook -> supervisor -> motor values.
+
+The hook, its gateway, the block length logic, the converter and the import
+scan are the production code. The game is a model: its blocks end at a page
+that cannot be read, so reading too far crashes the check. With --elf the hook
+is the machine code of that payload instead of a host build of its source.
+This shows what is computed, not that a game sends it or how it feels.
+"""
+import argparse, hashlib, json, os, struct, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from fixture_support import function
+from import_scan_fixture import scanner_program
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--payload", type=Path, default=ROOT / "payload")
+parser.add_argument("--elf", type=Path)
+options = parser.parse_args()
+payload = options.payload.resolve()
+source = (payload / "wireless_ds4.c").read_text(encoding="utf-8-sig")
+types = source[source.index("#define POORDS4_GAME_BRIDGE_MAGIC"):source.index("static pid_t g_game_bridge_direct_pid")]
+
+
+def copied_code(path):
+    """The range that is copied into a game, and where the hook is in it."""
+    data = path.read_bytes()
+    sections = struct.unpack_from("<Q", data, 40)[0]
+    size, count = struct.unpack_from("<HH", data, 58)
+    headers = [struct.unpack_from("<IIQQQQIIQQ", data, sections + i * size) for i in range(count)]
+    symbols = {}
+    for h in headers:
+        if h[1] == 2:
+            names = headers[h[6]][4]
+            for at in range(h[4], h[4] + h[5], 24):
+                name, _, _, _, value, _ = struct.unpack_from("<IBBHQQ", data, at)
+                end = data.index(b"\0", names + name)
+                symbols[data[names + name:end].decode()] = value
+    entry = symbols["game_audio2_set_attributes_stub"]
+    home = next(h for h in headers if h[1] == 1 and h[2] & 4 and h[3] <= entry < h[3] + h[5])
+    start, end = symbols["game_pad_read_state_stub"], symbols["game_pad_bridge_stub_end"]
+    assert start <= entry < end
+    return data[home[4] + start - home[3]:home[4] + end - home[3]], entry - start
+
+
+PROGRAM = r'''
+#include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "wireless_ds4.h"
+#include "pad_types.h"
+#include "haptic_tap_game.h"
+#include "ds4_haptics.h"
+''' + types + r'''
+static __attribute__((always_inline)) inline int poords4_output_pointer_here(intptr_t v){(void)v;return 1;}
+#define POORDS4_TAIL_CALL return
+__attribute__((noinline)) int32_t
+''' + function(source, "game_audio2_set_attributes_stub") + '\nstatic int\n' + function(source, "game_bridge_make_gateway") + r'''
+#include "code.h"
+#define CHECK(x) do{if(!(x)){fprintf(stderr,"%s line %d: %s\n",scenario,__LINE__,#x);return 1;}}while(0)
+static const char *scenario="";
+typedef int32_t (*Call)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+typedef struct {uint32_t id,reserved;uint64_t value,size;} Attribute;
+
+/* What the bridge maps into a game: code, gateway, arguments. */
+static uint8_t arena[1u<<18] __attribute__((aligned(4096)));
+static GamePadBridgeTriggerArgs *args;
+static PoorDS4HapticTap *tap;
+static Call gateway;
+static uint64_t got[6];
+static _Atomic unsigned natives;
+static __attribute__((noinline)) int32_t native(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
+    got[0]=a;got[1]=b;got[2]=c;got[3]=d;got[4]=e;got[5]=f;natives++;return -77;
+}
+static int install(void){
+    memset(arena,0,sizeof arena);natives=0;
+    if(mprotect(arena,sizeof arena,PROT_READ|PROT_WRITE|PROT_EXEC))return 1;
+    memcpy(arena,code,sizeof code);
+    uint8_t *gate=arena+(1u<<17);
+    args=(GamePadBridgeTriggerArgs*)(gate+4096);tap=&args->haptic;
+    intptr_t entry=sizeof code>1?(intptr_t)arena+CODE_ENTRY:(intptr_t)game_audio2_set_attributes_stub;
+    if(game_bridge_make_gateway(gate,(intptr_t)gate,(intptr_t)args,entry,2) || gate[0]!=0x4c || gate[2]!=0x15)return 1;
+    args->input.magic=POORDS4_GAME_BRIDGE_MAGIC;args->magic=POORDS4_TRIGGER_ARGS_MAGIC;
+    tap->magic=POORDS4_HAPTIC_MAGIC;tap->hooks=1;tap->fp_set_attributes=(intptr_t)native;
+    gateway=(Call)(void*)gate;return 0;
+}
+/* A block that can only be read, right before a page that cannot be. */
+static float *guarded(unsigned frames){
+    size_t size=(frames*8u+4095u)&~4095u;
+    uint8_t *p=mmap(0,size+4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    mprotect(p+size,4096,PROT_NONE);
+    return (float*)(p+size-frames*8u);
+}
+static void lock_block(float *block){mprotect((void*)((uintptr_t)block&~4095ul),4096,PROT_READ);}
+static int32_t play(uint32_t handle,const void *block){
+    const void *pointer=block;Attribute a={0,0,(uint64_t)(uintptr_t)&pointer,8};
+    return gateway(handle,(uint64_t)(uintptr_t)&a,1,4,5,6);
+}
+
+/* Everything the game passes reaches Sony's function, and its answer the game. */
+static int passes_on(void){
+    CHECK(!install());
+    float *block=guarded(256);const void *pointer=block;Attribute a={0,0,(uint64_t)(uintptr_t)&pointer,8};
+    CHECK(gateway(0x60002,(uint64_t)(uintptr_t)&a,1,UINT64_MAX,0x5555,0x6666)==-77);
+    CHECK(natives==1 && got[0]==0x60002 && got[1]==(uint64_t)(uintptr_t)&a && got[2]==1 && got[3]==UINT64_MAX && got[4]==0x5555 && got[5]==0x6666);
+    CHECK(tap->port[0].port==0x60002 && tap->port[0].blocks==1 && tap->port[0].block==(uint64_t)(uintptr_t)block);
+    /* Other ports: speakers, the pad's own speaker, odd handles. */
+    static const uint32_t others[]={0,2,0x30001,0x50000,0x70000,0x160002,0x80060002};
+    for(unsigned i=0;i<sizeof others/4;i++)CHECK(play(others[i],block)==-77);
+    CHECK(natives==8 && tap->port[0].blocks==1 && !tap->port[1].port);
+    /* Lists that are not a block of sound. */
+    const void *odd=(const char*)block+2,*none=0;
+    Attribute list[3]={{3,0,(uint64_t)(uintptr_t)&pointer,8},{0,0,(uint64_t)(uintptr_t)&pointer,4},{0,0,0,8}};
+    gateway(0x60002,(uint64_t)(uintptr_t)list,3,0,0,0);
+    list[0]=(Attribute){0,0,(uint64_t)(uintptr_t)&odd,8};list[1]=(Attribute){0,0,(uint64_t)(uintptr_t)&none,8};
+    gateway(0x60002,(uint64_t)(uintptr_t)list,2,0,0,0);
+    gateway(0x60002,0,1,0,0,0);gateway(0x60002,(uint64_t)(uintptr_t)&a,17,0,0,0);
+    gateway(0x60002,UINT64_C(0xffff800000001000),1,0,0,0);gateway(0x60002,(uint64_t)(uintptr_t)&a,0,0,0,0);
+    CHECK(natives==14 && tap->port[0].blocks==1);
+    list[0]=(Attribute){7,0,16,8};list[1]=a;gateway(0x60002,(uint64_t)(uintptr_t)list,2,0,0,0);
+    CHECK(natives==15 && tap->port[0].blocks==2 && !tap->port[0].head);
+    /* A fifth port finds no place and is only passed on. */
+    for(uint32_t i=3;i<8;i++)CHECK(play(0x60000+i,block)==-77);
+    CHECK(tap->port[3].port==0x60005 && natives==20);
+    for(unsigned i=0;i<4;i++)CHECK(tap->port[i].blocks==(i?1u:2u));
+    /* Arguments that are not ours: never jump to an unknown address. */
+    tap->magic=0;CHECK((uint32_t)play(0x60002,block)==0x80268001u && natives==20);
+    tap->magic=POORDS4_HAPTIC_MAGIC;tap->fp_set_attributes=0;CHECK((uint32_t)play(0x60002,block)==0x80268001u);
+    return 0;
+}
+/* Nothing is read before the supervisor says how much, and never more. */
+static int reads_only_that(void){
+    CHECK(!install());
+    uint8_t *closed=mmap(0,4096,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(play(0x60002,closed)==-77 && tap->port[0].blocks==1 && !tap->port[0].head);
+    static const uint32_t wrong[]={1,255,257,2049,2304,4096,UINT32_MAX};
+    for(unsigned i=0;i<sizeof wrong/4;i++){tap->port[0].frames=wrong[i];play(0x60002,closed);}
+    CHECK(tap->port[0].blocks==8 && !tap->port[0].head);
+    uint32_t head=0;
+    for(uint32_t frames=256;frames<=2048;frames+=256){
+        float *block=guarded(frames);
+        for(unsigned i=0;i<frames*2;i++)block[i]=0;
+        block[frames*2-1]=1;lock_block(block);          /* the very last sample counts */
+        tap->port[0].frames=frames;CHECK(play(0x60002,block)==-77);head+=frames/256;
+        CHECK(tap->port[0].head==head && tap->port[0].ring[(head-1)%32].high[1]>32000 && !tap->port[0].ring[(head-1)%32].high[0]);
+        CHECK(frames==256 || tap->port[0].ring[(head-2)%32].high[1]<1000);     /* the filter rings a little */
+    }
+    CHECK(!tap->port[0].odd);return 0;
+}
+/* The integer figures against the same filter in floating point. */
+static int measures(void){
+    static const struct {double hz,left,right;} tone[]={{30,1,.5},{60,.3,.3},{160,.9,.1},{400,.05,1},{1000,.6,.6},{3000,.2,.8}};
+    float *block=guarded(256);
+    for(unsigned t=0;t<sizeof tone/sizeof tone[0];t++){
+        CHECK(!install());tap->port[0].port=0x60002;tap->port[0].frames=256;
+        double split[2]={0,0};
+        for(unsigned n=0;n<40;n++){
+            double low[2]={0,0},high[2]={0,0};
+            for(unsigned i=0;i<256;i++)for(unsigned s=0;s<2;s++){
+                double v=sin(2*M_PI*tone[t].hz*(n*256+i)/48000)*(s?tone[t].right:tone[t].left);
+                block[i*2+s]=(float)v;split[s]+=(v-split[s])*(1-exp(-2*M_PI*160/48000));
+                low[s]=fmax(low[s],fabs(split[s]));high[s]=fmax(high[s],fabs(v-split[s]));
+            }
+            play(0x60002,block);
+            for(unsigned s=0;s<2;s++){
+                CHECK(fabs(tap->port[0].ring[n%32].low[s]/32768.-low[s])<.001);
+                CHECK(fabs(tap->port[0].ring[n%32].high[s]/32768.-high[s])<.001);
+            }
+        }
+        CHECK(tap->port[0].head==40 && !tap->port[0].odd);
+    }
+    uint32_t odd=0;float f;uint32_t b;
+    #define SAMPLE(v) (f=(v),memcpy(&b,&f,4),poords4_haptic_sample(b,&odd))
+    CHECK(SAMPLE(0.f)==0 && SAMPLE(-0.f)==0 && SAMPLE(1.f)==32767 && SAMPLE(-1.f)==-32767 && SAMPLE(.5f)==16384 && SAMPLE(-.25f)==-8192);
+    CHECK(SAMPLE(1.f/32768)==1 && SAMPLE(1e-9f)==0 && SAMPLE(1e-40f)==0 && SAMPLE(2.5f)==32767 && SAMPLE(-7.99f)==-32767 && !odd);
+    static const float bad[]={8.f,-1e10f,INFINITY,-INFINITY,NAN};
+    for(unsigned i=0;i<5;i++){odd=0;CHECK(SAMPLE(bad[i])==0 && odd);}
+    /* What is no audio counts as silence, and leaves nothing behind. */
+    CHECK(!install());tap->port[0].port=0x60002;tap->port[0].frames=256;
+    for(unsigned i=0;i<512;i++)block[i]=1;
+    block[300]=NAN;play(0x60002,block);
+    CHECK(tap->port[0].odd==1 && tap->port[0].head==1 && !tap->port[0].split[0] && !tap->port[0].split[1]);
+    CHECK(!tap->port[0].ring[0].low[0] && !tap->port[0].ring[0].high[0] && !tap->port[0].ring[0].low[1] && !tap->port[0].ring[0].high[1]);
+    return 0;
+}
+/* Audio threads that open their ports at the same moment. */
+enum {ROUNDS=3000};
+static _Atomic int arrived[ROUNDS];
+static PoorDS4HapticTap opened[ROUNDS];
+static float *shared;
+static void *audio_thread(void *n){
+    for(int round=0;round<ROUNDS;round++){
+        arrived[round]++;
+        for(int spins=0;arrived[round]<4;)if(++spins>200)sched_yield();
+        const void *block=shared;Attribute a={0,0,(uint64_t)(uintptr_t)&block,8};
+        poords4_haptic_call(&opened[round],0x60000u+(uint32_t)(uintptr_t)n,(uint64_t)(uintptr_t)&a,1);
+    }
+    return 0;
+}
+static int threads(void){
+    shared=guarded(256);
+    pthread_t t[4];
+    for(uintptr_t i=0;i<4;i++)pthread_create(&t[i],0,audio_thread,(void*)(i+1));
+    for(int i=0;i<4;i++)pthread_join(t[i],0);
+    for(int round=0;round<ROUNDS;round++){
+        unsigned found=0;
+        for(int i=0;i<4;i++){CHECK(opened[round].port[i].blocks==1);found|=1u<<(opened[round].port[i].port&7);}
+        CHECK(found==0x1e);
+    }
+    return 0;
+}
+
+/* ---- a game and the supervisor, in virtual time ---- */
+typedef float (*Signal)(double seconds,unsigned side);
+typedef struct {
+    unsigned frames;                    /* the true length */
+    int (*sends)(unsigned long block);  /* 0: the game skips this one */
+    Signal signal;
+    int neighbour;                      /* memory after a block can be read */
+    unsigned poll_us,percent;           /* time between two looks */
+    unsigned long block;double next_ms,now_ms,look_ms;float *buffer[4];
+    HapPort port;unsigned most,told,refused;unsigned random;
+} World;
+static World w;
+static void world(unsigned frames,Signal signal){
+    install();memset(&w,0,sizeof w);w.frames=frames;w.signal=signal;w.poll_us=8500;w.percent=100;w.random=1;w.now_ms=w.look_ms=w.next_ms=5000;
+    for(int i=0;i<4;i++)w.buffer[i]=guarded(frames);
+}
+static int copy(uint64_t from,void *to,size_t size){    /* wireless_ds4_haptic_copy */
+    for(int i=0;i<4;i++){
+        uint64_t start=(uint64_t)(uintptr_t)w.buffer[i],end=start+w.frames*8u;
+        if(from<start || from>=end)continue;
+        size_t have=(size_t)(end-from);
+        if(size>have && !w.neighbour)return -1;
+        memset(to,0,size);memcpy(to,(void*)(uintptr_t)from,size<have?size:have);return 0;
+    }
+    return -1;
+}
+static void look(void){                                 /* as ds4_rumble_haptics */
+    static uint32_t samples[4096];
+    uint64_t now=(uint64_t)w.now_ms;PoorDS4HapticPort *port=&tap->port[0];
+    if(!port->port)return;
+    uint32_t need=hap_length(&w.port,port,now);
+    if(need){int r=copy(port->block,samples,need*8u);w.refused+=r!=0;hap_proof(&w.port,r?0:samples);}
+    if(w.port.frames!=port->frames && (!w.neighbour || w.port.frames<=w.frames)){port->frames=w.port.frames;w.told++;}
+    if(w.port.frames>w.most)w.most=w.port.frames;
+    hap_convert(&w.port,port,now,w.percent);
+}
+static int peak[2],least[2];
+static void run_ms(double ms){
+    double end=w.now_ms+ms;peak[0]=peak[1]=0;least[0]=least[1]=255;
+    while(w.now_ms<end){
+        if(w.next_ms<=w.look_ms){
+            w.now_ms=w.next_ms;w.next_ms+=w.frames/48.;
+            unsigned long n=w.block++;
+            if(w.sends && !w.sends(n))continue;
+            float *b=w.buffer[n%4];
+            for(unsigned i=0;i<w.frames;i++)for(unsigned s=0;s<2;s++)b[i*2+s]=w.signal((n*w.frames+i)/48000.,s);
+            play(0x60002,b);
+        } else {
+            w.now_ms=w.look_ms;w.random=w.random*1103515245u+12345u;
+            w.look_ms+=w.poll_us/1000.+(w.random>>16)%1500/1000.;
+            look();
+            for(int m=0;m<2;m++){if(w.port.values[m]>peak[m])peak[m]=w.port.values[m];if(w.port.values[m]<least[m])least[m]=w.port.values[m];}
+        }
+    }
+}
+static double level=1,hz=50;static unsigned sides=3;static double phase,from=0,until=1e9;
+static float tone(double t,unsigned s){return t<from||t>=until||!(sides&(1u<<s))?0:(float)(level*sin(2*M_PI*hz*t+(s?phase:0)));}
+static float broken(double t,unsigned s){(void)t;(void)s;uint32_t v=0x7f123456;float f;memcpy(&f,&v,4);return f;}
+static float samples16(double t,unsigned s){(void)s;int16_t p[2]={(int16_t)(30000*sin(300*t)),(int16_t)(30000*cos(300*t))};float f;memcpy(&f,p,4);return f;}
+
+/* The true length is found, by steps that are each proved first. */
+static int lengths(void){
+    for(unsigned frames=256;frames<=2048;frames+=256){
+        world(frames,tone);run_ms(400);CHECK(w.port.frames==256);        /* soon, and always safe */
+        run_ms(3200);CHECK(w.port.frames==frames && tap->port[0].frames==frames && w.most==frames && !w.refused);
+        run_ms(20000);CHECK(w.port.frames==frames && w.most==frames && w.told==(frames==256?1u:2u) && !w.port.given_up);
+    }
+    return 0;
+}
+static int every_second(unsigned long n){return n%2==0;}
+static int one_in_four(unsigned long n){return n%4==0;}
+static int with_pauses(unsigned long n){return n%100<50;}
+static int two_in_three(unsigned long n){return n%3!=2;}
+static int slow_once(unsigned long n){return n<188 || n>=188+356 || n%2==0;}     /* for 1.9 s: one window at most */
+static int at_random(unsigned long n){return (n*2654435761u>>13)%3==0;}
+/* A game that does not send all the time looks as if its blocks were longer.
+ * The copy from outside then ends the matter: the block before a closed page. */
+static int gaps(void){
+    int (*pattern[])(unsigned long)={every_second,one_in_four,with_pauses,at_random};
+    for(unsigned p=0;p<4;p++)for(unsigned frames=256;frames<=1024;frames*=2){
+        world(frames,tone);w.sends=pattern[p];run_ms(12000);
+        CHECK(w.most<=frames);                          /* and nothing crashed */
+    }
+    /* Pauses alone are never taken for longer blocks, even where it could be read. */
+    world(256,tone);w.sends=with_pauses;w.neighbour=1;run_ms(20000);CHECK(w.most==256);
+    /* Nor is a rate that fits no length, or one that did not last. */
+    world(256,tone);w.sends=two_in_three;w.neighbour=1;run_ms(9000);CHECK(w.most==256);
+    for(int start=0;start<10;start++){
+        world(256,tone);w.sends=slow_once;w.neighbour=1;w.next_ms+=start*100;run_ms(9000);CHECK(w.most==256);
+    }
+    /* Four good copies in a row, no less. */
+    static const uint32_t silent[512];static uint32_t loud[512];loud[511]=0x7f800000;
+    HapPort p={.wanted=256};
+    for(int i=0;i<3;i++)hap_proof(&p,silent);
+    CHECK(!p.frames);hap_proof(&p,0);for(int i=0;i<3;i++)hap_proof(&p,silent);
+    CHECK(!p.frames);hap_proof(&p,loud);for(int i=0;i<3;i++)hap_proof(&p,silent);
+    CHECK(!p.frames && p.bad==2);hap_proof(&p,silent);CHECK(p.frames==256);
+    return 0;
+}
+static unsigned long faster_from;
+static int halves(unsigned long n){return n>=faster_from || n%2==0;}
+/* A wrong length is taken back as soon as blocks come faster. */
+static int taken_back(void){
+    world(256,tone);w.sends=halves;w.neighbour=1;faster_from=1000;     /* 5.3 s */
+    run_ms(5200);CHECK(w.port.frames==512);
+    run_ms(500);CHECK(w.port.frames==256);
+    run_ms(9000);CHECK(w.port.frames==256);return 0;
+}
+static int not_audio(void){
+    world(256,broken);run_ms(3000);CHECK(!w.port.frames && !w.most && w.port.given_up && !w.port.values[0]);
+    /* 16-bit samples, first while they are silent. */
+    world(256,samples16);w.signal=tone;level=0;run_ms(500);level=1;CHECK(w.port.frames==256);
+    w.signal=samples16;run_ms(1000);CHECK(!w.port.frames && w.port.given_up && !w.port.values[0] && !w.port.values[1]);
+    run_ms(3000);CHECK(!w.port.frames && !tap->port[0].frames);
+    /* One stray block does not end it. */
+    world(256,tone);run_ms(500);w.signal=broken;run_ms(10);w.signal=tone;run_ms(500);CHECK(w.port.frames==256 && w.port.values[0]);
+    return 0;
+}
+
+static int feel(void){
+    hz=50;level=.8;world(256,tone);run_ms(1000);run_ms(1000);
+    int low_large=least[0],low_small=peak[1];CHECK(low_large>120 && low_small<low_large);
+    hz=600;world(256,tone);run_ms(1000);run_ms(1000);CHECK(least[1]>120 && peak[0]<least[1]);
+    /* Quiet: below the gate nothing moves. */
+    hz=50;level=.07;world(256,tone);run_ms(1500);CHECK(!peak[0] && !peak[1]);
+    /* Stronger audio, stronger motors; so with the setting. */
+    int before=0;
+    for(int i=2;i<=10;i++){level=i/10.;world(256,tone);run_ms(1000);run_ms(500);CHECK(least[0]>before);before=least[0];}
+    CHECK(before>=235);         /* the low band keeps 95 % of 50 Hz */
+    /* A slow wave is one effect, not a new value every few ms. */
+    level=.6;
+    for(hz=35;hz<300;hz*=1.4){world(256,tone);run_ms(1000);run_ms(1000);CHECK(peak[0]-least[0]<12 && peak[1]-least[1]<12);}
+    hz=50;
+    before=0;level=.6;
+    for(unsigned p=25;p<=200;p*=2){world(256,tone);w.percent=p;run_ms(1000);run_ms(500);CHECK(least[0]>before && least[0]>=HAP_START);before=least[0];}
+    /* The two sides in opposite phase are as strong as in the same. */
+    level=.8;phase=M_PI;world(256,tone);run_ms(1000);run_ms(1000);CHECK(abs(least[0]-low_large)<=2);phase=0;
+    /* One side alone: that side's motor alone. */
+    sides=1;world(256,tone);run_ms(500);run_ms(500);CHECK(least[0]>100 && !peak[1]);
+    sides=2;world(256,tone);run_ms(500);run_ms(500);CHECK(least[1]>100 && !peak[0]);
+    sides=3;return 0;
+}
+/* A knock of 5 ms, at any place in a block and between two looks. */
+static int hits(void){
+    static const unsigned length[]={256,512,1024,2048};
+    level=1;hz=200;
+    for(unsigned l=0;l<4;l++)for(int at=0;at<40;at++){
+        world(length[l],tone);from=4.03+at*.0021;until=from+.005;
+        run_ms(4000);CHECK(!peak[0] && !peak[1]);
+        double t=w.now_ms,first=0,last=0;
+        while(w.now_ms<t+700){run_ms(4);if(w.port.values[0] || w.port.values[1]){if(!first)first=w.now_ms;last=w.now_ms;}}
+        /* Before it is over in the audio, or one look later; it can be felt; and it ends. */
+        double heard=5000+from*1000;
+        CHECK(first && first<heard+30 && last-first>=50 && last<heard+260);
+    }
+    from=0;until=1e9;return 0;
+}
+/* The game stops sending, or is suspended in the middle of an effect. */
+static int limit;static int stops_at(unsigned long n){return (int)n<limit;}
+static int stops(void){
+    static const unsigned length[]={256,512,1024,2048};
+    level=1;hz=50;
+    for(unsigned l=0;l<4;l++){
+        world(length[l],tone);w.sends=stops_at;limit=(int)(4000*48/length[l]);
+        run_ms(4000);CHECK(w.port.values[0]>200);
+        run_ms(140);CHECK(!w.port.values[0] && !w.port.values[1]);
+        run_ms(1000);CHECK(!peak[0] && !peak[1]);
+        limit=1<<30;run_ms(150);CHECK(w.port.values[0]>200);     /* and goes on */
+    }
+    /* The supervisor was held up: it goes on with what is new. */
+    world(256,tone);run_ms(1000);w.look_ms+=2000;run_ms(2100);CHECK(w.port.values[0]>200);
+    /* A count that went back is no reason to go round the ring for minutes. */
+    w.port.head=tap->port[0].head+5;run_ms(300);CHECK(w.port.values[0]>200);
+    /* A new session finds the length that the last one set. */
+    w.port=(HapPort){0};run_ms(200);CHECK(w.port.frames==256 && w.port.values[0]>200);
+    return 0;
+}
+static const struct {const char *name;int (*run)(void);} all[]={{"passes_on",passes_on},{"reads_only_that",reads_only_that},
+    {"measures",measures},{"threads",threads},{"lengths",lengths},{"gaps",gaps},{"taken_back",taken_back},{"not_audio",not_audio},
+    {"feel",feel},{"hits",hits},{"stops",stops}};
+int main(int argc,char **argv){
+    alarm(40);
+    for(unsigned i=0;argc>1 && i<sizeof all/sizeof all[0];i++)
+        if(!strcmp(all[i].name,argv[1])){scenario=argv[1];return all[i].run();}
+    for(unsigned i=0;i<sizeof all/sizeof all[0];i++)puts(all[i].name);
+    return argc>1;
+}
+'''
+
+# The import is optional: whatever is odd about it, the pad's hooks stay.
+SCAN = r'''
+int main(void){
+    GameBridgeImportHook hooks[POORDS4_GAME_BRIDGE_MAX_IMPORT_HOOKS];uint32_t count=0;
+    const char *names[]={"sceAudioOut2PortSetAttributes","8XTArSPyWHk","8XTArSPyWHk#K#K"};
+    static Elf64_Sym two[2];static char both[64];
+    for(unsigned n=0;n<3;n++)for(unsigned variant=0;variant<6;variant++){
+        prepare(names[n]);
+        /* The game's table: scePadReadState, then the audio function. */
+        int first=snprintf(both,sizeof both,"scePadReadState")+1;strcpy(both+first,names[n]);
+        two[0]=(Elf64_Sym){.st_info=STT_FUNC};two[1]=(Elf64_Sym){.st_name=(uint32_t)first,.st_info=STT_FUNC};
+        section.symtab=(uintptr_t)two;section.symtab_size=sizeof two;
+        memcpy(table,both,sizeof both);section.strtab_size=(uint64_t)first+strlen(names[n])+1;
+        ordinary[0]=(Elf64_Rela){.r_offset=0,.r_info=ELF64_R_INFO(0,R_X86_64_GLOB_DAT)};
+        ordinary[1]=(Elf64_Rela){.r_offset=8,.r_info=ELF64_R_INFO(1,R_X86_64_GLOB_DAT)};
+        section.plt_rela=section.plt_rela_size=0;section.rela=(uintptr_t)ordinary;section.rela_size=2*sizeof ordinary[0];
+        slots[0]=(uint64_t)originals[0];slots[1]=(uint64_t)originals[12];
+        if(variant==1)originals[12]=0;                  /* switched off or not there */
+        if(variant==2)slots[1]=0x7777000;               /* somebody else's */
+        if(variant==3)slots[1]=0x7777000;               /* the same while an old bridge is looked for */
+        if(variant==4)slots[0]=0x7777000;               /* the pad's own import is still strict */
+        if(variant==5)slots[1]=(uintptr_t)slots;        /* in another module, while an old bridge is looked for */
+        int result=scan(variant==3 || variant==5,&count,hooks);
+        if(variant==0)CHECK(!result && count==2 && hooks[0].kind==0 && hooks[1].kind==12);
+        if(variant==1 || variant==2 || variant==5)CHECK(!result && count==1 && hooks[0].kind==0);
+        if(variant==3)CHECK(!result && count==2 && hooks[1].kind==12 && hooks[1].original==originals[12]);
+        if(variant==4)CHECK(result!=0);
+    }
+    /* A game with this import alone has no pad to serve. */
+    prepare(names[0]);symbol.st_info=STT_FUNC;slots[0]=(uint64_t)originals[12];
+    CHECK(scan(0,&count,hooks)!=0 && !count);
+    return 0;
+}
+'''
+
+with tempfile.TemporaryDirectory(prefix="poords4-ds4-haptics-") as temporary:
+    root = Path(temporary)
+    code, entry = copied_code(options.elf) if options.elf else (b"\0", 0)
+    (root / "code.h").write_text("#define CODE_ENTRY %d\nstatic const uint8_t code[]={%s};\n" % (entry, ",".join(map(str, code))))
+    (root / "check.c").write_text(PROGRAM, encoding="utf-8")
+    (root / "scan.c").write_text("#define mdbg_copyout remote_reader_copyout\n" + scanner_program(source, SCAN), encoding="utf-8")
+    cc = os.environ.get("POORDS4_HOST_CC", "gcc")
+    extra = os.environ.get("POORDS4_RUMBLE_TEST_CFLAGS", "").split()
+    build_error = ""
+    for name in ("check", "scan"):
+        built = subprocess.run([cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", *extra, "-I", str(root), "-I", str(payload),
+                                str(root / (name + ".c")), "-o", str(root / name), "-lpthread", "-lm"],
+                               capture_output=True, text=True)
+        build_error += built.stderr if built.returncode else ""
+    groups = {}
+    if not build_error:
+        names = subprocess.run([str(root / "check")], capture_output=True, text=True, check=True).stdout.split()
+        runs = {n: subprocess.Popen([str(root / "check"), n], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in names}
+        runs["import"] = subprocess.Popen([str(root / "scan")], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for n, process in runs.items():
+            out, err = process.communicate(timeout=60)
+            groups[n] = {"compiled": True, "passed": process.returncode == 0,
+                         "error": err[-3000:] or ("exit %d" % process.returncode if process.returncode else "")}
+    passed = bool(groups) and all(g["passed"] for g in groups.values())
+    print(json.dumps({"compiled": not build_error, "passed": passed, "groups": groups, "error": build_error[-4000:],
+                      "hook": "machine code of the payload" if options.elf else "host build",
+                      "sources": {n: hashlib.sha256((payload / n).read_bytes()).hexdigest()
+                                  for n in ("haptic_tap_game.h", "ds4_haptics.h", "wireless_ds4.c")},
+                      "console_contacted": False, "physical_rumble_verified": False}, indent=2))
+sys.exit(0 if passed else 1)

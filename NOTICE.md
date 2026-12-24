@@ -99,4 +99,9 @@ AnyPad PS5 by elmonomalvad0 (GPL-3.0-or-later) for the way to the console's
 Bluetooth chip, without including its source, and the PS Developer Wiki
 ("DS4-BT") for the output report.
 
+The experimental haptics (`payload/haptic_tap_game.h`, `payload/ds4_haptics.h`)
+use the hook, the integer sample conversion, the shaping rule and its constants
+from the same branch (696b2ea and 1034ddf). That work credits HamsterCL's
+KytyPS5 pull request 1397 for the idea of splitting the audio into two bands.
+
 PoorDS4 is distributed under GPL-3.0-or-later. See [LICENSE](LICENSE).

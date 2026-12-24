@@ -158,8 +158,9 @@ if 'GameInputFocus' in session:
 rumble_stop = 'ds4_rumble_feed(' in session
 program += 'static int ds4_rumble_stops;\n'
 if rumble_stop:
-    program += ('static void ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes,uint64_t now)'
-                '{(void)now;ds4_rumble_stops+=!routes;}\n')
+    program += ('static void ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes,'
+                'const PoorDS4GameBridgeStatus *status,uint64_t now)'
+                '{(void)status;(void)now;ds4_rumble_stops+=!routes;}\n')
 program += '#define DS4_RUMBLE_STOPS %d\n' % rumble_stop
 program += 'static unsigned '+session
 program += r'''

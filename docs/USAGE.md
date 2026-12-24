@@ -84,8 +84,8 @@ to turn it off. The file is read only at startup.
 
 PoorDS4 then also writes the game's ordinary two-motor commands
 (`scePadSetVibration`) to the DS4 over the console's own Bluetooth link.
-DualSense haptics and adaptive triggers are not converted. A game that uses
-nothing else stays silent.
+A game that only uses DualSense haptics stays silent, unless
+[haptics](#experimental-haptics) are turned on as well.
 
 When a DS4 is connected, both motors turn for half a second and the message
 **PoorDS4: DualShock 4 rumble ready** appears. This happens once per start,
@@ -116,8 +116,45 @@ Known limits and risks:
 | `interval_us=N ... interval_sent=N` | How often the pad sends input, in microseconds, and the value sent back to it in milliseconds so that this stays as it is. `pairs=0` means it could not be measured; then 8 is sent. |
 | `writer ready` | The chip took the test reports. |
 | `pad input stopped` / `back` | The pad sent nothing for 0.2 seconds, so writing paused. |
-| `session vibrations=N strongest=L/S route_failed=0` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. `route_failed=1` means that the console refused its own vibration call, which ends rumble for that session. |
+| `session vibrations=N strongest=L/S route_failed=0 slowest_us=N` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. `route_failed=1` means that the console refused its own vibration call, which ends this part of rumble for that session. Haptics do not depend on it. `slowest_us` is the longest time that this work held up the input loop, in microseconds. |
 | `writer closed written=N failed=N` | The chip is closed again. |
+
+### Experimental haptics
+
+Off by default, and only together with `ds4-rumble`. Create a file named
+`/data/poords4/ds4-haptics` and start PoorDS4 again. It may be empty or hold a
+strength from `10` to `200` in percent; without a number it is 100.
+
+Most PS5 games play their effects as audio for the DualSense's actuators.
+PoorDS4 then measures that audio in the game and turns it into the DS4's two
+motor speeds: lows to the large motor, highs to the small one, and an effect on
+one side to the motor of that side. When a game also sends ordinary vibration,
+the stronger value of each motor is used.
+
+What to expect:
+
+- You feel when something happens, how strong it is and roughly on which side.
+  Fine textures such as rain or gravel become a plain rumble. A DS4 has two
+  motors with a weight and no actuators that could play them.
+- Adaptive triggers cannot be reproduced. A DS4 has no motors in its triggers.
+- It works only while the DS4 is the game's only controller. The audio does
+  not tell which player it belongs to.
+- Try `ds4-rumble` alone first. This part also hooks one audio function in the
+  game (`sceAudioOut2PortSetAttributes`), which can crash the game if a game
+  uses it in an unknown way. It only reads the audio, and only after a copy
+  taken from outside showed that it can be read and holds valid samples.
+- It has not been tested on a console. The rule and its constants come from
+  Raid-evel, who tuned them on 13.42.
+
+| Line | Meaning |
+| --- | --- |
+| `DS4 HAPTICS strength=N%` | Read at startup. `0` means that the file was missing or rumble is off. |
+| `DS4 HAPTICS ready` | The hook is in the running game. |
+| `not available in this game` | The game does not import that function, or it could not be hooked. `haptic_import` and `haptic_hooks` in `game-pad-bridge-last.txt` tell which. |
+| `off: not the game's only pad` | Another controller is active in the game. |
+| `port=0x6000N frames=N blocks=N` | The game plays haptic audio in blocks of that length. |
+| `given up: odd=N unreadable=N` | The audio was not in the known format, so it is no longer read. |
+| `session port=... strongest=N% motors=L/S` | At the end of a game: the strongest audio, and the strongest motor values made of it. |
 
 ## Diagnostics
 

@@ -7,14 +7,21 @@
  * decides what is valid: menus, reconnects, failures and session ends. It is
  * unchanged. Here the same record is only read, on every turn of the session
  * loop (about 8 ms), so that a pad reacts sooner, and used only while the
- * relay's route is good. */
+ * relay's route is good.
+ *
+ * With /data/poords4/ds4-haptics as well, the game's haptic audio is turned
+ * into motor values too (ds4_haptics.h), and the stronger of both counts. The
+ * audio does not tell whose pad it is for, so this needs the DualShock 4 to
+ * be the game's only pad. The file may hold a strength in percent. */
 #ifndef POORDS4_DS4_RUMBLE_H
 #define POORDS4_DS4_RUMBLE_H
 
 #include "ds4_bt_writer.h"
+#include "ds4_haptics.h"
 #include "game_rumble_relay.h"
 
 #define DS4_RUMBLE_FILE     POORDS4_DATA_DIR "/ds4-rumble"
+#define DS4_HAPTICS_FILE    POORDS4_DATA_DIR "/ds4-haptics"
 #define DS4_RUMBLE_CHECK_MS 250u
 #define DS4_RUMBLE_SILENT_MS 200u       /* a pad normally sends every few ms */
 #define DS4_RUMBLE_LOST_MS  1000u       /* after this its link may be another one */
@@ -44,6 +51,12 @@ typedef struct {
     /* since the session began */
     unsigned starts;
     uint8_t moving, top_large, top_small;
+    unsigned slowest_us;        /* longest turn of ds4_rumble_feed */
+    /* the game's haptic audio */
+    unsigned haptics;           /* strength in percent, 0: off */
+    HapPort port[POORDS4_HAPTIC_PORTS];
+    int haptics_state;          /* last one logged */
+    uint8_t top_haptic[2];
 } Ds4Rumble;
 
 static Ds4Rumble g_ds4_rumble = {.slot = -1};
@@ -127,6 +140,41 @@ ds4_rumble_route(Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes, uint64_t no
     return NULL;
 }
 
+/* The relay's route for the served pad where haptic audio is concerned. It
+ * may have failed: that is about the console's own vibration call, which the
+ * writer does not use. */
+static const PoorDS4GameRumbleRelay *
+ds4_rumble_haptic_route(const Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes)
+{
+    for (unsigned i = 0; routes && r->slot >= 0 && i < POORDS4_MAX_SLOTS; ++i)
+        if ((int)routes[i].source_slot == r->slot && routes[i].generation &&
+            routes[i].session == r->session && routes[i].epoch == r->epoch)
+            return &routes[i];
+    return NULL;
+}
+
+/* Whether that player's pad is the only one the game has. */
+static int
+ds4_rumble_alone(const PoorDS4GameBridgeStatus *status, unsigned slot)
+{
+    unsigned others = 0;
+    for (unsigned i = 0; i < POORDS4_MAX_SLOTS; ++i)
+        others += i != slot && status->slots[i].active;
+    return slot < POORDS4_MAX_SLOTS && status->slots[slot].active && !others;
+}
+
+/* The strength in the file's text: 10 to 200, anything else is 100. */
+static unsigned
+ds4_rumble_percent(const char *text)
+{
+    unsigned value = 0, digits = 0;
+    while (*text == ' ')
+        text++;
+    for (; *text >= '0' && *text <= '9' && digits < 4; ++text, ++digits)
+        value = value * 10u + (unsigned)(*text - '0');
+    return digits && value >= 10u && value <= 200u ? value : 100u;
+}
+
 /* What the game wants of the served pad's motors, from its last request.
  * read: whether command and published could be read this time. */
 static void
@@ -193,6 +241,59 @@ ds4_rumble_start(void)
     }
     g_ds4_rumble.on = ds4_bt_writer_start();
     poords4_log("[PoorDS4] DS4 RUMBLE experimental writer started=%d\n", g_ds4_rumble.on);
+    FILE *file = g_ds4_rumble.on ? fopen(DS4_HAPTICS_FILE, "r") : NULL;
+    if (file) {
+        char text[16] = {0};
+        (void)!fread(text, 1, sizeof text - 1, file);
+        fclose(file);
+        g_ds4_rumble.haptics = ds4_rumble_percent(text);
+    }
+    wireless_ds4_haptic_enable(g_ds4_rumble.haptics != 0);
+    poords4_log("[PoorDS4] DS4 HAPTICS strength=%u%%\n", g_ds4_rumble.haptics);
+}
+
+/* The haptic audio as two motor values, 0 when there is none or it cannot be
+ * told whose it is. */
+static void
+ds4_rumble_haptics(Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes,
+                   const PoorDS4GameBridgeStatus *status, uint64_t now, uint8_t value[2])
+{
+    static uint32_t samples[POORDS4_HAPTIC_FRAMES_MAX * 2u];
+    static PoorDS4HapticTap tap;
+    const PoorDS4GameRumbleRelay *route = ds4_rumble_haptic_route(r, routes);
+    value[0] = value[1] = 0;
+    if (!r->haptics || !route || !status)
+        return;
+    int state = !ds4_rumble_alone(status, route->slot) ? 1 :
+                wireless_ds4_haptic_read(route->game_pid, route->game_args, &tap) != 0 ? 2 : 3;
+    if (state != r->haptics_state)
+        poords4_log("[PoorDS4] DS4 HAPTICS %s\n", state == 1 ? "off: not the game's only pad" :
+                    state == 2 ? "not available in this game" : "ready");
+    r->haptics_state = state;
+    if (state != 3)
+        return;
+    for (unsigned i = 0; i < POORDS4_HAPTIC_PORTS; ++i) {
+        HapPort *p = &r->port[i];
+        const PoorDS4HapticPort *port = &tap.port[i];
+        if (!port->port)
+            continue;
+        int given_up = p->handle == port->port && p->given_up;
+        uint32_t need = hap_length(p, port, now);
+        if (need)
+            hap_proof(p, wireless_ds4_haptic_copy(route->game_pid, route->game_args, port->block,
+                                                  samples, need * 2u * sizeof samples[0]) == 0 ? samples : NULL);
+        if (p->frames != port->frames &&
+            wireless_ds4_haptic_frames(route->game_pid, route->game_args, i, p->frames) == 0)
+            poords4_log("[PoorDS4] DS4 HAPTICS port=0x%x frames=%u blocks=%u\n",
+                        port->port, p->frames, port->blocks);
+        if (p->given_up && !given_up)
+            poords4_log("[PoorDS4] DS4 HAPTICS port=0x%x given up: odd=%u unreadable=%u\n",
+                        port->port, port->odd, p->bad);
+        hap_convert(p, port, now, r->haptics);
+        for (unsigned motor = 0; motor < 2 && !route->muted; ++motor)
+            if (p->values[motor] > value[motor])
+                value[motor] = (uint8_t)p->values[motor];
+    }
 }
 
 /* Reads the served pad's last sample. When the reader has none, nothing is
@@ -254,15 +355,24 @@ ds4_rumble_service(pid_t reader_pid, intptr_t reader_args, uint64_t now)
                     r->connected, r->slot, r->pad);
 }
 
+static uint64_t
+ds4_rumble_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
 /* On every turn of the session loop, now in nanoseconds. routes NULL: the
  * session is over. */
 static void
-ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, uint64_t now)
+ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, const PoorDS4GameBridgeStatus *status, uint64_t now)
 {
     Ds4Rumble *r = &g_ds4_rumble;
-    uint8_t large, small;
+    uint8_t large, small, haptic[2];
     if (!r->on)
         return;
+    uint64_t began = ds4_rumble_us();
     ds4_rumble_listen(r, now / UINT64_C(1000000));
     const PoorDS4GameRumbleRelay *route = ds4_rumble_route(r, routes, now);
     PoorDS4GameOutputCommand command = {0};
@@ -270,8 +380,12 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, uint64_t now)
     int read = route && wireless_ds4_game_rumble_request(route->game_pid, route->game_args,
                                                          route->slot, &command, &published) == 0;
     ds4_rumble_request(r, route, read, &command, published, now);
-    large = r->large;
-    small = r->small;
+    ds4_rumble_haptics(r, routes, status, now / UINT64_C(1000000), haptic);
+    large = r->large > haptic[0] ? r->large : haptic[0];
+    small = r->small > haptic[1] ? r->small : haptic[1];
+    for (unsigned i = 0; i < 2; ++i)
+        if (haptic[i] > r->top_haptic[i])
+            r->top_haptic[i] = haptic[i];
     ds4_bt_writer_feed(large, small);
     if ((large || small) && !r->moving)
         r->starts++;
@@ -280,9 +394,21 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, uint64_t now)
         r->top_large = large;
     if (small > r->top_small)
         r->top_small = small;
+    uint64_t took = ds4_rumble_us() - began;
+    if (took > r->slowest_us)
+        r->slowest_us = (unsigned)took;
     if (!routes) {
-        poords4_log("[PoorDS4] DS4 RUMBLE session vibrations=%u strongest=%u/%u route_failed=%d\n",
-                    r->starts, r->top_large, r->top_small, r->route_failed);
+        poords4_log("[PoorDS4] DS4 RUMBLE session vibrations=%u strongest=%u/%u route_failed=%d slowest_us=%u\n",
+                    r->starts, r->top_large, r->top_small, r->route_failed, r->slowest_us);
+        r->slowest_us = 0;
+        for (unsigned i = 0; i < POORDS4_HAPTIC_PORTS; ++i)
+            if (r->port[i].handle)
+                poords4_log("[PoorDS4] DS4 HAPTICS session port=0x%x frames=%u blocks=%u strongest=%u%% motors=%u/%u\n",
+                            r->port[i].handle, r->port[i].frames, r->port[i].blocks,
+                            r->port[i].strongest * 100u / 32767u, r->top_haptic[0], r->top_haptic[1]);
+        memset(r->port, 0, sizeof r->port);
+        r->haptics_state = 0;
+        r->top_haptic[0] = r->top_haptic[1] = 0;
         r->starts = 0;
         r->route_failed = 0;
         r->top_large = r->top_small = 0;

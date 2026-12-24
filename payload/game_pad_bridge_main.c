@@ -1413,7 +1413,7 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
             game_rumble_routes_tick(rumbles,rumble_now,game_alive);
             last_rumble_tick=rumble_now;
         }
-        ds4_rumble_feed(rumbles,rumble_now);
+        ds4_rumble_feed(rumbles,&last_bridge_status,rumble_now);
         GameFocusSlot *primary = &focus.slots[primary_slot];
         if (read_result != 0 || seq == last_seq)
             primary->missed++;
@@ -1839,7 +1839,7 @@ run_game_session(pid_t reader_pid, intptr_t reader_args,
             break;
         }
     }
-    ds4_rumble_feed(NULL,monotonic_milliseconds()*UINT64_C(1000000));
+    ds4_rumble_feed(NULL,NULL,monotonic_milliseconds()*UINT64_C(1000000));
     if (g_shutdown_requested && end_reason == SESSION_END_STOP_REQUESTED)
         end_reason = SESSION_END_LIFECYCLE;
     int final_image_state = wireless_ds4_game_bridge_image_state(game_pid);
