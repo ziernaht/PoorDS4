@@ -87,11 +87,19 @@ PoorDS4 then also writes the game's ordinary two-motor commands
 A game that only uses DualSense haptics stays silent, unless
 [haptics](#experimental-haptics) are turned on as well.
 
-About two seconds after a DS4 is connected, both motors should turn for half a
-second. About two seconds later the message **PoorDS4: rumble test sent. Did the
-DualShock 4 vibrate?** appears. This happens once per start, before any game.
-The message means that the chip took the test and that the pad still sends
-input. Only you can tell whether it moved.
+A test runs once per start, before any game. About two seconds after a DS4 is
+connected, PoorDS4 asks the pad which channel takes its commands, with reports
+that keep the motors still. A second later both motors should turn: once, then
+after a pause twice in a row, then three times. Each group sends the command in
+another way, so the number of vibrations in a row tells which way works. When
+the pad does not answer the question, there are four groups, one for each
+likely channel, and normally only one of them is felt. The light bar should be
+green during the test.
+
+At the end, about 15 seconds after the pad connected, the message **PoorDS4:
+rumble test over. How many vibrations in a row did you feel?** appears. It means
+that the chip took the test and that the pad still sends input. Only you can
+tell whether it moved.
 
 If the pad's input ends during this test, the message is **PoorDS4: DualShock 4
 stopped answering, rumble is off** and nothing more is written until PoorDS4 is
@@ -110,9 +118,10 @@ Known limits and risks:
 - The likely cause is that the writer cancelled reads that were still pending
   in the chip. [BossQuickDock](https://github.com/ramalhoboss/BossQuickDock)
   found and fixed the same failure that way. This version no longer cancels
-  anything. On the same console it read the chip three times and the DS4 went on
-  working. It did not find the pad, so no vibration was written: that part is
-  still untested there.
+  anything. On the same console it has read the chip and written a test since,
+  and both controllers went on working. The DS4 did not vibrate: the test went
+  to a channel that is right on another console, and may not be there. This
+  version looks for the channel. That is not tested on a console yet.
 - PS5s have different Bluetooth chips. Only `0e8d:3603` (MediaTek) and
   `1286:2059` (Marvell/NXP) are used. On any other, such as `0e8d:3605` in the
   PS5 Pro, rumble stays off.
@@ -139,9 +148,13 @@ Known limits and risks:
 | `look=1 link=0x...` | The pad's link was found. `link=0xffff` means it was not. `pending=1` means that a read is left to end by itself. |
 | `interval_us=N ... interval_sent=N` | How often the pad sends input, in microseconds, and the value sent back to it in milliseconds so that this stays as it is. `pairs=0` means it could not be measured; then 8 is sent. |
 | `id=0x11 length=79 holds=c000 mode_sent=0x20` | The last input report seen: its number, its length, and two bytes that tell what it holds. `id=0x13 length=207 holds=c080` is one with sound from the microphone; then `mode_sent=0xa1` keeps the microphone on. |
-| `the pad goes on after the reads; test vibration` | The pad still sent input two seconds after the chip was read. The test reports follow. |
+| `the pad goes on after the reads` | The pad still sent input two seconds after the chip was read. The search for its control channel follows. |
+| `control=0x41 answer=0 answer_ps4=0` | The channel on which the pad confirmed commands, `0x0` if none. The answers are to the short report and to one with every setting as a PS4 sends it: `0` means accepted, `-1` none. |
+| `answers=N from=0x... echo=1 rejects=0` | How many answers were read, and the console's channel they came on. `echo=1` means that the pad answered a plain Bluetooth echo, so what is written does reach it. |
+| `serving=0x41/0x0 mode=0x.. flags=0x..` | How a game's values are sent. The second channel is used only when the pad did not accept anything on the first. |
+| `the pad goes on after that; test vibration, groups=N` | It still did a second after the search. The vibrations follow. |
 | `writer test done, the pad goes on` | It also did two seconds after the test reports. |
-| `writer stopped: the pad's input ended after ...` | `the chip was read` or `test reports`: the step after which the pad stopped. |
+| `writer stopped: the pad's input ended after ...` | `the chip was read`, `the search for its control channel` or `test reports`: the step after which the pad stopped. |
 | `pad input stopped` / `back` | The pad sent nothing for 0.2 seconds, so writing paused. |
 | `session vibrations=N strongest=L/S route_failed=0 slowest_us=N` | At the end of a game: how often it asked for vibration, and the strongest values. `0` means that the game sent none. `route_failed=1` means that the console refused its own vibration call, which ends this part of rumble for that session. Haptics do not depend on it. `slowest_us` is the longest time that this work held up the input loop, in microseconds. |
 | `chip kept open: pending read=N report=N` | A transfer has not ended. The chip is closed when it does, because closing would cancel it. |

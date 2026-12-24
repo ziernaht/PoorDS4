@@ -10,8 +10,11 @@
   cancelled, only known Bluetooth chips are used, and rumble turns itself off
   when the pad stops answering during the start-up test. In the second test the
   DS4 went on working but was not found, because it sent the longer report it
-  uses while its microphone is on. That report is recognized now. Vibration
-  itself has not been seen on that console yet.
+  uses while its microphone is on. That report is recognized now. In the third
+  test the start-up test was written and both controllers went on working, but
+  the DS4 did not vibrate. The writer now asks the pad for its control channel
+  instead of assuming one, and the start-up test tries several ways to send the
+  command. Vibration itself has not been seen on that console yet.
 - Experimental, off by default: turn a game's DualSense haptic audio into the
   DS4's two motor speeds. Enabled by `/data/poords4/ds4-haptics` in addition to
   the file above. See [usage](docs/USAGE.md#experimental-haptics). Not yet

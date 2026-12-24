@@ -103,8 +103,12 @@ chip's descriptor from an AnyPad fork by brunocdasilva79-dev. The longer input
 reports, and the byte that keeps the microphone on, are described in
 [hbashton's DS4Windows fork](https://github.com/hbashton/DS4Windows),
 [PadForge](https://github.com/hifihedgehog/PadForge) by hifihedgehog and
-[ds4mac](https://github.com/khallmark/ds4mac) by khallmark. No code of any of
-these is included, but the check models that descriptor.
+[ds4mac](https://github.com/khallmark/ds4mac) by khallmark. The report with every
+setting follows the PS4 traffic that
+[SensePost](https://sensepost.com/blog/2020/dual-pod-shock-emotional-abuse-of-a-dualshock/)
+published, and that the pad's channel numbers differ was seen in a
+[linux-bluetooth trace](https://www.spinics.net/lists/linux-bluetooth/msg42771.html).
+No code of any of these is included, but the check models that descriptor.
 
 The experimental haptics (`payload/haptic_tap_game.h`, `payload/ds4_haptics.h`)
 use the hook, the integer sample conversion, the shaping rule and its constants
