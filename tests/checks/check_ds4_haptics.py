@@ -7,7 +7,7 @@ that cannot be read, so reading too far crashes the check. With --elf the hook
 is the machine code of that payload instead of a host build of its source.
 This shows what is computed, not that a game sends it or how it feels.
 """
-import argparse, hashlib, json, os, struct, subprocess, sys, tempfile
+import argparse, hashlib, json, os, re, struct, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,7 +25,7 @@ types = source[source.index("#define POORDS4_GAME_BRIDGE_MAGIC"):source.index("s
 
 
 def copied_code(path):
-    """The range that is copied into a game, and where the hook is in it."""
+    """The range that is copied into a game, and where the two hooks are in it."""
     data = path.read_bytes()
     sections = struct.unpack_from("<Q", data, 40)[0]
     size, count = struct.unpack_from("<HH", data, 58)
@@ -38,11 +38,16 @@ def copied_code(path):
                 name, _, _, _, value, _ = struct.unpack_from("<IBBHQQ", data, at)
                 end = data.index(b"\0", names + name)
                 symbols[data[names + name:end].decode()] = value
-    entry = symbols["game_audio2_set_attributes_stub"]
-    home = next(h for h in headers if h[1] == 1 and h[2] & 4 and h[3] <= entry < h[3] + h[5])
+    entries = [symbols["game_audio2_set_attributes_stub"], symbols["game_audio2_get_state_stub"]]
+    home = next(h for h in headers if h[1] == 1 and h[2] & 4 and h[3] <= entries[0] < h[3] + h[5])
     start, end = symbols["game_pad_read_state_stub"], symbols["game_pad_bridge_stub_end"]
-    assert start <= entry < end
-    return data[home[4] + start - home[3]:home[4] + end - home[3]], entry - start
+    assert all(start <= entry < end for entry in entries)
+    return data[home[4] + start - home[3]:home[4] + end - home[3]], [entry - start for entry in entries]
+
+
+# The register of each hook's gateway, as the bridge is told to make it.
+registers = re.search(r"args_in_rcx\[POORDS4_GAME_BRIDGE_API_COUNT\] = \{([^}]*)\};", source).group(1).split(",")
+registers = [int(r) for r in registers] + [0] * 14
 
 
 PROGRAM = r'''
@@ -64,7 +69,9 @@ PROGRAM = r'''
 static __attribute__((always_inline)) inline int poords4_output_pointer_here(intptr_t v){(void)v;return 1;}
 #define POORDS4_TAIL_CALL return
 __attribute__((noinline)) int32_t
-''' + function(source, "game_audio2_set_attributes_stub") + '\nstatic int\n' + function(source, "game_bridge_make_gateway") + r'''
+''' + function(source, "game_audio2_set_attributes_stub") + r'''
+__attribute__((noinline)) int32_t
+''' + function(source, "game_audio2_get_state_stub") + '\nstatic int\n' + function(source, "game_bridge_make_gateway") + r'''
 #include "code.h"
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"%s line %d: %s\n",scenario,__LINE__,#x);return 1;}}while(0)
 static const char *scenario="";
@@ -75,11 +82,18 @@ typedef struct {uint32_t id,reserved;uint64_t value,size;} Attribute;
 static uint8_t arena[1u<<18] __attribute__((aligned(4096)));
 static GamePadBridgeTriggerArgs *args;
 static PoorDS4HapticTap *tap;
-static Call gateway;
+static Call gateway,question;
 static uint64_t got[6];
 static _Atomic unsigned natives;
 static __attribute__((noinline)) int32_t native(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
     got[0]=a;got[1]=b;got[2]=c;got[3]=d;got[4]=e;got[5]=f;natives++;return -77;
+}
+/* The console's answer about a port. */
+static uint32_t console_says[2];static int32_t console_result;static uint32_t *state_at;
+static __attribute__((noinline)) int32_t native_state(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f){
+    got[0]=a;got[1]=b;got[2]=c;got[3]=d;got[4]=e;got[5]=f;natives++;
+    if(state_at)memcpy(state_at,console_says,sizeof console_says);
+    return console_result;
 }
 static int install(void){
     memset(arena,0,sizeof arena);natives=0;
@@ -88,10 +102,13 @@ static int install(void){
     uint8_t *gate=arena+(1u<<17);
     args=(GamePadBridgeTriggerArgs*)(gate+4096);tap=&args->haptic;
     intptr_t entry=sizeof code>1?(intptr_t)arena+CODE_ENTRY:(intptr_t)game_audio2_set_attributes_stub;
-    if(game_bridge_make_gateway(gate,(intptr_t)gate,(intptr_t)args,entry,2) || gate[0]!=0x4c || gate[2]!=0x15)return 1;
+    if(game_bridge_make_gateway(gate,(intptr_t)gate,(intptr_t)args,entry,REGISTER) || gate[0]!=0x4c || gate[2]!=0x15)return 1;
+    entry=sizeof code>1?(intptr_t)arena+STATE_ENTRY:(intptr_t)game_audio2_get_state_stub;
+    if(game_bridge_make_gateway(gate+16,(intptr_t)gate+16,(intptr_t)args,entry,STATE_REGISTER) || gate[16]!=0x4c || gate[18]!=0x15)return 1;
     args->input.magic=POORDS4_GAME_BRIDGE_MAGIC;args->magic=POORDS4_TRIGGER_ARGS_MAGIC;
     tap->magic=POORDS4_HAPTIC_MAGIC;tap->hooks=1;tap->fp_set_attributes=(intptr_t)native;
-    gateway=(Call)(void*)gate;return 0;
+    tap->state_hooks=1;tap->fp_get_state=(intptr_t)native_state;
+    gateway=(Call)(void*)gate;question=(Call)(void*)(gate+16);return 0;
 }
 /* A block that can only be read, right before a page that cannot be. */
 static float *guarded(unsigned frames){
@@ -135,6 +152,52 @@ static int passes_on(void){
     /* Arguments that are not ours: never jump to an unknown address. */
     tap->magic=0;CHECK((uint32_t)play(0x60002,block)==0x80268001u && natives==20);
     tap->magic=POORDS4_HAPTIC_MAGIC;tap->fp_set_attributes=0;CHECK((uint32_t)play(0x60002,block)==0x80268001u);
+    return 0;
+}
+/* The game asks whether its pad has haptics. */
+static uint32_t output(uint32_t out,uint32_t channels){return out|channels<<16;}
+static int answers(void){
+    CHECK(!install());
+    /* The last 8 bytes before a page that cannot be used: no more is touched. */
+    uint32_t *edge=(uint32_t*)((uint8_t*)guarded(512)+4096-8);
+    state_at=edge;console_result=0;
+    #define ASK(port,out,channels,volume) (console_says[0]=output(out,channels),console_says[1]=(uint16_t)(volume)|0x50000u,\
+        question(port,(uint64_t)(uintptr_t)edge,3,4,5,6))
+    /* Until the supervisor says so, the console's answer stands. */
+    CHECK(ASK(0x60002,0,2,-1)==0 && edge[0]==output(0,2) && edge[1]==0x5ffff);
+    CHECK(natives==1 && got[0]==0x60002 && got[1]==(uint64_t)(uintptr_t)edge && got[2]==3 && got[3]==4 && got[4]==5 && got[5]==6);
+    CHECK(tap->asked==1 && !tap->changed && tap->said[0]==output(0,2) && tap->said[1]==0x5ffff && !tap->said_result);
+    tap->connect=1;
+    /* A port that nothing is on becomes the controller's, with sound. */
+    static const struct {uint32_t out,channels;int volume;uint32_t now_out,now_channels;int now_volume;} change[]={
+        {0,2,-1,4,2,-1},{0,2,127,4,2,127},{0,0,0,4,2,127},{1,2,127,4,2,127},{0x40,2,100,4,2,100},{4,0,127,4,2,127},{4,2,0,4,2,127},{0x44,1,0,0x44,1,127}};
+    for(unsigned i=0;i<sizeof change/sizeof change[0];i++){
+        CHECK(ASK(0x60002,change[i].out,change[i].channels,change[i].volume)==0);
+        CHECK(edge[0]==output(change[i].now_out,change[i].now_channels) && edge[1]==((uint16_t)change[i].now_volume|0x50000u));
+        CHECK(tap->changed==i+1 && tap->said[0]==console_says[0] && tap->said[1]==console_says[1]);
+    }
+    /* A DualSense's own answer is left as it is, whatever it says. */
+    CHECK(ASK(0x60002,4,2,127)==0 && edge[0]==output(4,2) && tap->changed==8);
+    CHECK(ASK(0x60005,0x44,1,-1)==0 && edge[0]==output(0x44,1) && edge[1]==0x5ffff && tap->changed==8 && tap->asked==11);
+    /* Other ports: speakers, the pad's own speaker. */
+    static const uint32_t others[]={0,2,0x20001,0x30001,0x40001,0x50000,0x70000,0x160002,0x1000006};
+    for(unsigned i=0;i<sizeof others/4;i++)CHECK(ASK(others[i],0,2,0)==0 && edge[0]==output(0,2) && edge[1]==0x50000);
+    CHECK(tap->asked==11 && tap->changed==8);
+    /* An error stays one, and nothing is written. */
+    console_result=(int32_t)0x80260503;
+    CHECK((uint32_t)ASK(0x60002,0,2,0)==0x80260503u && edge[0]==output(0,2) && edge[1]==0x50000 && tap->changed==8 && tap->said_result==console_result);
+    CHECK((uint32_t)question(0x60002,0,0,0,0,0)==0x80260503u && tap->changed==8);
+    /* Nor through a pointer that cannot be one. */
+    console_result=0;state_at=0;
+    CHECK(!question(0x60002,0,0,0,0,0) && !question(0x60002,0xfff0,0,0,0,0) && !question(0x60002,UINT64_C(0xffff800000001000),0,0,0,0) &&
+          !question(0x60002,(uint64_t)(uintptr_t)edge+2,0,0,0,0) && tap->changed==8 && edge[1]==0x50000);
+    /* And it can be taken back. */
+    state_at=edge;tap->connect=0;CHECK(ASK(0x60002,0,2,-1)==0 && edge[0]==output(0,2) && tap->changed==8);
+    /* The sound and the question do not mix, and never a jump to an unknown address. */
+    float *block=guarded(256);unsigned before=natives;
+    CHECK(play(0x60002,block)==-77 && tap->port[0].blocks==1 && natives==before+1);
+    tap->fp_get_state=0;CHECK((uint32_t)ASK(0x60002,0,2,0)==0x80268001u && natives==before+1);
+    tap->fp_get_state=(intptr_t)native_state;tap->magic=0;CHECK((uint32_t)ASK(0x60002,0,2,0)==0x80268001u && natives==before+1);
     return 0;
 }
 /* Nothing is read before the supervisor says how much, and never more. */
@@ -348,6 +411,19 @@ static int feel(void){
     int before=0;
     for(int i=2;i<=10;i++){level=i/10.;world(256,tone);run_ms(1000);run_ms(500);CHECK(least[0]>before);before=least[0];}
     CHECK(before>=235);         /* the low band keeps 95 % of 50 Hz */
+    /* A quiet game: at a higher setting its effects pass the gate, on one side too. */
+    level=.05;world(256,tone);w.percent=100;run_ms(1500);CHECK(!peak[0] && !peak[1]);
+    CHECK(w.port.strongest>1500 && w.port.strongest<1700 && w.port.recent==w.port.strongest);
+    world(256,tone);w.percent=400;run_ms(1000);run_ms(500);CHECK(least[0]>HAP_START && w.port.strongest<1700);
+    hz=160;sides=1;world(256,tone);w.percent=400;run_ms(500);run_ms(500);CHECK(least[0]>=HAP_SIDE_LARGE && !peak[1]);sides=3;
+    hz=600;world(256,tone);w.percent=400;run_ms(1000);run_ms(500);CHECK(least[1]>HAP_START && peak[0]<least[1]);hz=50;
+    /* However loud it is, a motor value is never more than 255. */
+    for(int i=5;i<=20;i++){
+        level=i/20.;hz=i&1?50:600;world(256,tone);w.percent=400;run_ms(1000);run_ms(500);
+        CHECK(least[0]>=0 && peak[0]<=255 && least[1]>=0 && peak[1]<=255);
+        if(i>=8)CHECK(least[i&1?0:1]>=250);     /* full strength from about 30 % on */
+    }
+    hz=50;
     /* A slow wave is one effect, not a new value every few ms. */
     level=.6;
     for(hz=35;hz<300;hz*=1.4){world(256,tone);run_ms(1000);run_ms(1000);CHECK(peak[0]-least[0]<12 && peak[1]-least[1]<12);}
@@ -396,7 +472,7 @@ static int stops(void){
     w.port=(HapPort){0};run_ms(200);CHECK(w.port.frames==256 && w.port.values[0]>200);
     return 0;
 }
-static const struct {const char *name;int (*run)(void);} all[]={{"passes_on",passes_on},{"reads_only_that",reads_only_that},
+static const struct {const char *name;int (*run)(void);} all[]={{"passes_on",passes_on},{"answers",answers},{"reads_only_that",reads_only_that},
     {"measures",measures},{"threads",threads},{"lengths",lengths},{"gaps",gaps},{"taken_back",taken_back},{"not_audio",not_audio},
     {"feel",feel},{"hits",hits},{"stops",stops}};
 int main(int argc,char **argv){
@@ -412,9 +488,10 @@ int main(int argc,char **argv){
 SCAN = r'''
 int main(void){
     GameBridgeImportHook hooks[POORDS4_GAME_BRIDGE_MAX_IMPORT_HOOKS];uint32_t count=0;
-    const char *names[]={"sceAudioOut2PortSetAttributes","8XTArSPyWHk","8XTArSPyWHk#K#K"};
+    const char *names[]={"sceAudioOut2PortSetAttributes","8XTArSPyWHk","8XTArSPyWHk#K#K","sceAudioOut2PortGetState","gatEUKG+Ea4","gatEUKG+Ea4#K#K"};
     static Elf64_Sym two[2];static char both[64];
-    for(unsigned n=0;n<3;n++)for(unsigned variant=0;variant<6;variant++){
+    for(unsigned n=0;n<6;n++)for(unsigned variant=0;variant<6;variant++){
+        const unsigned kind=n<3?12:13;
         prepare(names[n]);
         /* The game's table: scePadReadState, then the audio function. */
         int first=snprintf(both,sizeof both,"scePadReadState")+1;strcpy(both+first,names[n]);
@@ -424,29 +501,33 @@ int main(void){
         ordinary[0]=(Elf64_Rela){.r_offset=0,.r_info=ELF64_R_INFO(0,R_X86_64_GLOB_DAT)};
         ordinary[1]=(Elf64_Rela){.r_offset=8,.r_info=ELF64_R_INFO(1,R_X86_64_GLOB_DAT)};
         section.plt_rela=section.plt_rela_size=0;section.rela=(uintptr_t)ordinary;section.rela_size=2*sizeof ordinary[0];
-        slots[0]=(uint64_t)originals[0];slots[1]=(uint64_t)originals[12];
-        if(variant==1)originals[12]=0;                  /* switched off or not there */
+        slots[0]=(uint64_t)originals[0];slots[1]=(uint64_t)originals[kind];
+        if(variant==1)originals[kind]=0;                  /* switched off or not there */
         if(variant==2)slots[1]=0x7777000;               /* somebody else's */
         if(variant==3)slots[1]=0x7777000;               /* the same while an old bridge is looked for */
         if(variant==4)slots[0]=0x7777000;               /* the pad's own import is still strict */
         if(variant==5)slots[1]=(uintptr_t)slots;        /* in another module, while an old bridge is looked for */
         int result=scan(variant==3 || variant==5,&count,hooks);
-        if(variant==0)CHECK(!result && count==2 && hooks[0].kind==0 && hooks[1].kind==12);
+        if(variant==0)CHECK(!result && count==2 && hooks[0].kind==0 && hooks[1].kind==kind);
         if(variant==1 || variant==2 || variant==5)CHECK(!result && count==1 && hooks[0].kind==0);
-        if(variant==3)CHECK(!result && count==2 && hooks[1].kind==12 && hooks[1].original==originals[12]);
+        if(variant==3)CHECK(!result && count==2 && hooks[1].kind==kind && hooks[1].original==originals[kind]);
         if(variant==4)CHECK(result!=0);
     }
     /* A game with this import alone has no pad to serve. */
-    prepare(names[0]);symbol.st_info=STT_FUNC;slots[0]=(uint64_t)originals[12];
-    CHECK(scan(0,&count,hooks)!=0 && !count);
+    for(unsigned kind=12;kind<14;kind++){
+        prepare(names[kind==12?0:3]);symbol.st_info=STT_FUNC;slots[0]=(uint64_t)originals[kind];
+        CHECK(scan(0,&count,hooks)!=0 && !count);
+    }
     return 0;
 }
 '''
 
 with tempfile.TemporaryDirectory(prefix="poords4-ds4-haptics-") as temporary:
     root = Path(temporary)
-    code, entry = copied_code(options.elf) if options.elf else (b"\0", 0)
-    (root / "code.h").write_text("#define CODE_ENTRY %d\nstatic const uint8_t code[]={%s};\n" % (entry, ",".join(map(str, code))))
+    code, entry = copied_code(options.elf) if options.elf else (b"\0", [0, 0])
+    (root / "code.h").write_text(
+        "#define CODE_ENTRY %d\n#define STATE_ENTRY %d\n#define REGISTER %d\n#define STATE_REGISTER %d\nstatic const uint8_t code[]={%s};\n"
+        % (*entry, registers[12], registers[13], ",".join(map(str, code))))
     (root / "check.c").write_text(PROGRAM, encoding="utf-8")
     (root / "scan.c").write_text("#define mdbg_copyout remote_reader_copyout\n" + scanner_program(source, SCAN), encoding="utf-8")
     cc = os.environ.get("POORDS4_HOST_CC", "gcc")

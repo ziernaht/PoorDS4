@@ -178,7 +178,9 @@ Known limits and risks:
 
 Off by default, and only together with `ds4-rumble`. Create a file named
 `/data/poords4/ds4-haptics` and start PoorDS4 again. It may be empty or hold a
-strength from `10` to `200` in percent; without a number it is 100.
+strength from `10` to `400` in percent; without a number it is 100. Effects
+below 9 % of full strength do not move the motors, so that they are not on all
+the time. A higher strength also lifts quiet effects above that.
 
 Most PS5 games play their effects as audio for the DualSense's actuators.
 PoorDS4 then measures that audio in the game and turns it into the DS4's two
@@ -198,16 +200,23 @@ What to expect:
   game (`sceAudioOut2PortSetAttributes`), which can crash the game if a game
   uses it in an unknown way. It only reads the audio, and only after a copy
   taken from outside showed that it can be read and holds valid samples.
-- It has not been tested on a console. The rule and its constants come from
-  Raid-evel, who tuned them on 13.42.
+- Some games ask the console whether the pad has haptics at all
+  (`sceAudioOut2PortGetState`), and play silence when it has none. GTA VI is one
+  of them. While the DS4 is the game's only pad, PoorDS4 changes that one answer
+  to what a DualSense would give. A DualSense gets the console's own answer.
+- On a console, the first hook has run in GTA VI on 13.60. Blocks came, but
+  nothing was felt. The changed answer has not been tested on a console yet. The
+  rule and its constants come from Raid-evel, who tuned them on 13.42.
 
 | Line | Meaning |
 | --- | --- |
 | `DS4 HAPTICS strength=N%` | Read at startup. `0` means that the file was missing or rumble is off. |
-| `DS4 HAPTICS ready` | The hook is in the running game. |
-| `not available in this game` | The game does not import that function, or it could not be hooked. `haptic_import` and `haptic_hooks` in `game-pad-bridge-last.txt` tell which. |
+| `DS4 HAPTICS ready` | The hook is in the running game. `the game can ask about its pad`: so is the second one. |
+| `the game is told that its pad has haptics` / `what the console says` | From here on the answer is changed, or not any more. |
+| `not available in this game` | The game does not import that function, or it could not be hooked. `haptic_import`, `haptic_hooks` and `state_hooks` in `game-pad-bridge-last.txt` tell which. |
 | `off: not the game's only pad` | Another controller is active in the game. |
 | `port=0x6000N frames=N blocks=N` | The game plays haptic audio in blocks of that length. |
+| `audio blocks=N strongest=N% motors=L/S asked=N said=0x../N/N result=0x0 changed=N` | Every 10 seconds, about the time since the last line: blocks played, the strongest audio, and the strongest motor values made of it. `strongest=0.0%` means that the game played silence. Then, since the game began: how often it asked about the pad, the console's own last answer (output, channels, volume; output `0x4` is a controller), and how many answers were changed. |
 | `given up: odd=N unreadable=N` | The audio was not in the known format, so it is no longer read. |
 | `session port=... strongest=N% motors=L/S` | At the end of a game: the strongest audio, and the strongest motor values made of it. |
 

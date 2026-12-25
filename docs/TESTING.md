@@ -44,7 +44,10 @@ transfers. It covers the following behavior.
 - Optional haptics against a modeled game whose blocks end at a page that cannot
   be read: arguments passed on, block lengths of 256 to 2048 frames, games that
   send with gaps, audio in another format, hits, sides, and the end of an
-  effect. `check_ds4_haptics.py --elf payload/PoorDS4.elf` runs the machine
+  effect. The question whether the pad has haptics: every answer of the console,
+  errors, other ports, and a modeled game that plays silence until the answer is
+  yes, as GTA VI does, with a second player, a DualSense in the DS4's place and
+  the end of a session. `check_ds4_haptics.py --elf payload/PoorDS4.elf` runs the machine
   code of a built payload instead of a host build of the hook.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.
 - Reset rearming, stale supervisor identities and malformed development settings.

@@ -786,9 +786,9 @@ remote_pad_reader_stub_end(void)
  * game and must remain position independent: no local calls, global accesses,
  * or libc helpers are permitted in the copied range.
  */
-/* The last kind, sceAudioOut2PortSetAttributes, is optional: see
- * g_haptic_tap_enabled. The bridge does not depend on it. */
-#define POORDS4_GAME_BRIDGE_API_COUNT 13u
+/* The last two kinds, sceAudioOut2PortSetAttributes and PortGetState, are
+ * optional: see g_haptic_tap_enabled. The bridge does not depend on them. */
+#define POORDS4_GAME_BRIDGE_API_COUNT 14u
 #define POORDS4_GAME_BRIDGE_PAD_API_COUNT 12u
 #define POORDS4_GAME_BRIDGE_MAGIC UINT32_C(0x34424744) /* "DGB4" */
 #define POORDS4_GAME_BRIDGE_PAD_SIZE 120u
@@ -2617,6 +2617,25 @@ game_audio2_set_attributes_stub(uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     POORDS4_TAIL_CALL native(a, b, c, d, e, f);
 }
 
+/* sceAudioOut2PortGetState, by the same way. Sony's function answers first. */
+__attribute__((noinline, used, section(".text.ds4gamebridge")))
+int32_t
+game_audio2_get_state_stub(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
+{
+    register uintptr_t args_register __asm__("r10");
+    __asm__ volatile("" : "=r"(args_register));
+    GamePadBridgeTriggerArgs *t = (GamePadBridgeTriggerArgs *)args_register;
+    if (!poords4_output_pointer((intptr_t)t) || t->input.magic != POORDS4_GAME_BRIDGE_MAGIC ||
+        t->magic != POORDS4_TRIGGER_ARGS_MAGIC || t->haptic.magic != POORDS4_HAPTIC_MAGIC ||
+        !poords4_output_pointer(t->haptic.fp_get_state))
+        return (int32_t)0x80268001u;
+    int32_t (*native)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) =
+        (void *)t->haptic.fp_get_state;
+    int32_t result = native(a, b, c, d, e, f);
+    poords4_haptic_state(&t->haptic, (uint32_t)a, b, result);
+    return result;
+}
+
 __attribute__((noinline, used, section(".text.ds4gamebridge")))
 void
 game_pad_bridge_stub_end(void)
@@ -3008,6 +3027,15 @@ wireless_ds4_haptic_frames(pid_t pid, intptr_t args, unsigned port, uint32_t fra
     return game_rumble_transfer(pid, args + (intptr_t)offsetof(GamePadBridgeTriggerArgs, haptic) +
         (intptr_t)offsetof(PoorDS4HapticTap, port) + (intptr_t)(port * sizeof(PoorDS4HapticPort)) +
         (intptr_t)offsetof(PoorDS4HapticPort, frames), &frames, sizeof frames, 1);
+}
+
+int
+wireless_ds4_haptic_connect(pid_t pid, intptr_t args, uint32_t connect)
+{
+    if (!haptic_target(pid, args))
+        return -1;
+    return game_rumble_transfer(pid, args + (intptr_t)offsetof(GamePadBridgeTriggerArgs, haptic) +
+        (intptr_t)offsetof(PoorDS4HapticTap, connect), &connect, sizeof connect, 1);
 }
 
 int
@@ -5173,7 +5201,7 @@ game_bridge_dump_modules_report(
             "scePadReadState", "scePadReadStateExt", "scePadRead",
             "scePadReadExt", "scePadGetDataInternal",
             "scePadGetControllerInformation",
-            "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation", "sceAudioOut2PortSetAttributes"};
+            "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation", "sceAudioOut2PortSetAttributes", "sceAudioOut2PortGetState"};
         MOD_PRINT("\n--------------------------------------------------------------------------------\n");
         MOD_PRINT("Hooked Imports (%u hooks found):\n", hook_count);
         MOD_PRINT("--------------------------------------------------------------------------------\n");
@@ -5219,7 +5247,7 @@ game_bridge_collect_import_hooks(
         "scePadReadState", "scePadReadStateExt", "scePadRead",
         "scePadReadExt", "scePadGetDataInternal",
         "scePadGetControllerInformation",
-        "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation", "sceAudioOut2PortSetAttributes"};
+        "scePadGetExtControllerInformation", "scePadGetTriggerEffectState", "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect", "scePadDeviceClassGetExtendedInformation", "sceAudioOut2PortSetAttributes", "sceAudioOut2PortGetState"};
     for (unsigned kind = 0; kind < POORDS4_GAME_BRIDGE_API_COUNT; ++kind) {
         memset(nids[kind], 0, sizeof(nids[kind]));
         nid_encode(names[kind], nids[kind]);
@@ -5602,11 +5630,11 @@ game_bridge_collect_import_hooks(
 #endif
 }
 
-/* The original of the optional haptic import, 0 when it is off or missing.
+/* The original of an optional haptic import, 0 when it is off or missing.
  * On 13.42 the sceAudioOut2 functions are in libSceAudioOut (Raid-evel). A
  * library of their own is tried first. */
 static intptr_t __attribute__((unused))
-game_bridge_resolve_haptic(pid_t target, int report_fd)
+game_bridge_resolve_haptic(pid_t target, const char *symbol, int report_fd)
 {
     static const char *const names[] = {"libSceAudioOut2", "libSceAudioOut"};
     intptr_t original = 0;
@@ -5615,13 +5643,13 @@ game_bridge_resolve_haptic(pid_t target, int report_fd)
         uint32_t library = 0;
         if (get_lib_quiet(target, names[index], &library) != 0)
             continue;
-        original = resolve_sym(target, library, "sceAudioOut2PortSetAttributes");
+        original = resolve_sym(target, library, symbol);
         if (poords4_output_pointer(original))
             break;
         original = 0;
     }
-    report_printf(report_fd, "haptic_import enabled=%d library=%s address=0x%lx\n",
-                  g_haptic_tap_enabled, original ? names[index] : "none", (unsigned long)original);
+    report_printf(report_fd, "haptic_import enabled=%d library=%s name=%s address=0x%lx\n",
+                  g_haptic_tap_enabled, original ? names[index] : "none", symbol, (unsigned long)original);
     return original;
 }
 
@@ -6958,7 +6986,8 @@ wireless_ds4_game_bridge_run_passive(
         resolve_sym(target, libpad_handle, "scePadSetTriggerEffect"),
         resolve_sym(target, libpad_handle, "scePadDeviceClassGetExtendedInformation")
     };
-    originals[12] = game_bridge_resolve_haptic(target, report_fd);
+    originals[12] = game_bridge_resolve_haptic(target, "sceAudioOut2PortSetAttributes", report_fd);
+    originals[13] = game_bridge_resolve_haptic(target, "sceAudioOut2PortGetState", report_fd);
     uint8_t fingerprints[6][256];
     memset(fingerprints, 0, sizeof(fingerprints));
     for (unsigned index = 0; index < 6; ++index) {
@@ -7308,7 +7337,8 @@ wireless_ds4_game_bridge_run_passive(
         (uintptr_t)game_pad_set_vibration_mode_stub,
         (uintptr_t)game_pad_set_trigger_effect_stub,
         (uintptr_t)game_pad_device_class_info_stub,
-        (uintptr_t)game_audio2_set_attributes_stub
+        (uintptr_t)game_audio2_set_attributes_stub,
+        (uintptr_t)game_audio2_get_state_stub
     };
     if (local_stub_end <= local_stub_base)
         goto done;
@@ -7364,7 +7394,7 @@ wireless_ds4_game_bridge_run_passive(
         goto done;
     }
     intptr_t remote_stubs[POORDS4_GAME_BRIDGE_API_COUNT];
-    static const uint8_t args_in_rcx[POORDS4_GAME_BRIDGE_API_COUNT] = {0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    static const uint8_t args_in_rcx[POORDS4_GAME_BRIDGE_API_COUNT] = {0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2};
     for (unsigned index = 0; index < POORDS4_GAME_BRIDGE_API_COUNT; ++index) {
         remote_stubs[index] = code_address +
             (intptr_t)(local_stubs[index] - local_stub_base);
@@ -7470,9 +7500,13 @@ wireless_ds4_game_bridge_run_passive(
     trigger_args.client_binding_magic = POORDS4_CLIENT_BINDING_MAGIC;
     trigger_args.haptic.magic = POORDS4_HAPTIC_MAGIC;
     trigger_args.haptic.fp_set_attributes = originals[12];
-    for (uint32_t index = 0; index < hook_count; ++index)
+    trigger_args.haptic.fp_get_state = originals[13];
+    for (uint32_t index = 0; index < hook_count; ++index) {
         trigger_args.haptic.hooks += hooks[index].kind == 12u;
-    report_printf(report_fd, "haptic_hooks=%u\n", trigger_args.haptic.hooks);
+        trigger_args.haptic.state_hooks += hooks[index].kind == 13u;
+    }
+    report_printf(report_fd, "haptic_hooks=%u state_hooks=%u\n",
+                  trigger_args.haptic.hooks, trigger_args.haptic.state_hooks);
     trigger_args.input.slots[0].reserved[2] = POORDS4_CLIENT_BINDING_MAGIC;
     trigger_args.connection_policy = game_bridge_connection_policy(title);
     report_printf(report_fd, "controller_connection_policy=%s\n",

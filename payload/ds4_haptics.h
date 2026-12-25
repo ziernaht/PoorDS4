@@ -67,7 +67,7 @@ typedef struct {
     unsigned side_at;
     int both, values[2];
     uint64_t large_at, push_until;
-    uint32_t strongest;         /* sample, since the session began */
+    uint32_t strongest, recent; /* sample, since the session began and since the last log line */
 } HapPort;
 
 static uint32_t
@@ -85,16 +85,23 @@ hap_root(uint32_t value)
     return result;
 }
 
+/* A sample as if the game played it at that strength. So a higher one also
+ * lifts quiet effects above the gate. */
+static uint32_t
+hap_loud(uint32_t sample, unsigned percent)
+{
+    sample = sample * percent / 100u;
+    return sample > 32767u ? 32767u : sample;
+}
+
 /* A peak as a motor value: what is above the gate, to the power of 1.5 so
  * that hits stand out from a steady effect, above the motor's start. */
 static int32_t
-hap_level(uint32_t peak, unsigned percent)
+hap_level(uint32_t peak)
 {
     if (peak <= HAP_GATE)
         return 0;
-    uint64_t n = (uint64_t)(peak - HAP_GATE) * 65535u / (32767u - HAP_GATE) * percent / 100u;
-    if (n > 65535u)
-        n = 65535u;
+    uint64_t n = (uint64_t)(peak - HAP_GATE) * 65535u / (32767u - HAP_GATE);
     uint64_t y = n * hap_root((uint32_t)n * 65535u) / 65535u;
     return (int32_t)(HAP_START + y * (255u - HAP_START) / 65535u);
 }
@@ -168,9 +175,14 @@ hap_convert(HapPort *p, const PoorDS4HapticPort *port, uint64_t now, unsigned pe
         for (unsigned i = 0; i < 2; ++i) {
             /* The two bands of one tone are a quarter turn apart. */
             uint32_t all = hap_root(low[i] * low[i] + high[i] * high[i]);
-            p->side[p->side_at][i] = (uint16_t)(all > 32767u ? 32767u : all);
-            if (p->side[p->side_at][i] > p->strongest)
-                p->strongest = p->side[p->side_at][i];
+            all = all > 32767u ? 32767u : all;
+            if (all > p->strongest)
+                p->strongest = all;
+            if (all > p->recent)
+                p->recent = all;
+            p->side[p->side_at][i] = (uint16_t)hap_loud(all, percent);
+            low[i] = hap_loud(low[i], percent);
+            high[i] = hap_loud(high[i], percent);
         }
         p->side_at = (p->side_at + 1u) % HAP_HOLD;
         p->band[p->band_at][0] = (uint16_t)(low[0] > low[1] ? low[0] : low[1]);
@@ -183,8 +195,8 @@ hap_convert(HapPort *p, const PoorDS4HapticPort *port, uint64_t now, unsigned pe
             if (p->band[i][1] > light)
                 light = p->band[i][1];
         }
-        int l = hap_motor(&p->large, hap_level(deep, percent), HAP_HIT_LARGE, HAP_CALM_LARGE);
-        int s = hap_motor(&p->small, hap_level(light, percent), HAP_HIT_SMALL, HAP_CALM_SMALL);
+        int l = hap_motor(&p->large, hap_level(deep), HAP_HIT_LARGE, HAP_CALM_LARGE);
+        int s = hap_motor(&p->small, hap_level(light), HAP_HIT_SMALL, HAP_CALM_SMALL);
         if (l > large)
             large = l;
         if (s > small)
@@ -199,7 +211,7 @@ hap_convert(HapPort *p, const PoorDS4HapticPort *port, uint64_t now, unsigned pe
         if (p->side[i][1] > right)
             right = p->side[i][1];
     }
-    uint32_t strength = (left > right ? left : right) * percent / 32767u;
+    uint32_t strength = (left > right ? left : right) * 100u / 32767u;
     hap_pair(strength, pair);
     int only = left > HAP_GATE && right * 4u <= left && right <= HAP_OTHER_SIDE ? 1 :
                right > HAP_GATE && left * 4u <= right && left <= HAP_OTHER_SIDE ? 2 : 0;

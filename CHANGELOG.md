@@ -23,12 +23,18 @@
   after that: the commands went to a channel that follows the console's count of
   connections, not the pad's. Now the channel that the pad has confirmed is kept,
   its answers are also seen while its microphone is on, and the microphone's
-  setting is read before a command. These changes are not tested on a console
-  yet.
+  setting is read before a command. In the sixth test the DS4 vibrated in GTA VI
+  while its microphone was on. The return after a DualSense is not tested yet.
 - Experimental, off by default: turn a game's DualSense haptic audio into the
   DS4's two motor speeds. Enabled by `/data/poords4/ds4-haptics` in addition to
-  the file above. See [usage](docs/USAGE.md#experimental-haptics). Not yet
-  tested on a console.
+  the file above. See [usage](docs/USAGE.md#experimental-haptics). In the first
+  console test GTA VI on 13.60 played blocks on its haptic port, but nothing was
+  felt. The game asks the console whether the pad has haptics and plays silence
+  when it has none, as hadobedo read from its code (notes of FruityMusic). Now it
+  is told that it has, as long as the DS4 is its only pad. That is not tested on
+  a console yet. The log shows how strong the audio is while a game runs.
+- The haptics file takes a strength up to 400 percent, and a higher one also
+  lifts quiet effects above the least that moves a motor.
 
 ## v0.3.0
 

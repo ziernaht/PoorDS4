@@ -110,6 +110,11 @@ published, and that the pad's channel numbers differ was seen in a
 [linux-bluetooth trace](https://www.spinics.net/lists/linux-bluetooth/msg42771.html).
 No code of any of these is included, but the check models that descriptor.
 
+That GTA VI plays its haptics only when `sceAudioOut2PortGetState` reports a
+controller on the haptic port is known from the notes of
+[FruityMusic](https://github.com/hadobedo/FruityMusic) by hadobedo
+(GPL-3.0-or-later). No code of it is included.
+
 The experimental haptics (`payload/haptic_tap_game.h`, `payload/ds4_haptics.h`)
 use the hook, the integer sample conversion, the shaping rule and its constants
 from the same branch (696b2ea and 1034ddf). That work credits HamsterCL's
