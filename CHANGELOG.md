@@ -31,10 +31,14 @@
   console test GTA VI on 13.60 played blocks on its haptic port, but nothing was
   felt. The game asks the console whether the pad has haptics and plays silence
   when it has none, as hadobedo read from its code (notes of FruityMusic). Now it
-  is told that it has, as long as the DS4 is its only pad. That is not tested on
-  a console yet. The log shows how strong the audio is while a game runs.
-- The haptics file takes a strength up to 400 percent, and a higher one also
-  lifts quiet effects above the least that moves a motor.
+  is told that it has, as long as the DS4 is its only pad. In the second console
+  test the console's own answer was indeed "no controller", GTA VI played audio
+  up to full strength, and its effects were felt on the DS4. The log shows how
+  strong the audio is while a game runs.
+- The haptics file takes a strength from 10 to 400 percent, also while a game
+  runs. Above 100 it lifts quiet effects above the least that moves a motor.
+  Below, all effects stay and become softer. Before, a low strength took the
+  quiet ones away. The two changes in this point are not tested on a console yet.
 
 ## v0.3.0
 

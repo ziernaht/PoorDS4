@@ -14,7 +14,7 @@
  * audio does not tell whose pad it is for, so this needs the DualShock 4 to
  * be the game's only pad. Some games play it only for a pad with haptics; as
  * long as this pad is served, they are told that it has them. The file may
- * hold a strength in percent. */
+ * hold a strength in percent, which can be changed during a game. */
 #ifndef POORDS4_DS4_RUMBLE_H
 #define POORDS4_DS4_RUMBLE_H
 
@@ -27,6 +27,7 @@
 #define DS4_RUMBLE_CHECK_MS 250u
 #define DS4_RUMBLE_SILENT_MS 200u       /* a pad normally sends every few ms */
 #define DS4_HAPTICS_LOG_MS  10000u
+#define DS4_HAPTICS_FILE_MS 1000u       /* how often the strength is read during a game */
 #define DS4_RUMBLE_LOST_MS  1000u       /* after this its link may be another one */
 #define DS4_RUMBLE_PULSE_NS UINT64_C(40000000)      /* a pulse too short to be seen lasts this long */
 #define DS4_RUMBLE_KEEP_NS  UINT64_C(250000000)     /* a value lasts so long when it cannot be read */
@@ -68,6 +69,8 @@ typedef struct {
     unsigned slowest_us;        /* longest turn of ds4_rumble_feed */
     /* the game's haptic audio */
     unsigned haptics;           /* strength in percent, 0: off */
+    unsigned haptics_seen;      /* the one in the file at the last look */
+    uint64_t haptics_look;
     HapPort port[POORDS4_HAPTIC_PORTS];
     int haptics_state;          /* last one logged */
     uint8_t top_haptic[2], recent_haptic[2];
@@ -199,7 +202,7 @@ ds4_rumble_alone(const PoorDS4GameBridgeStatus *status, unsigned slot)
     return slot < POORDS4_MAX_SLOTS && status->slots[slot].active && !others;
 }
 
-/* The strength in the file's text: 10 to 400, anything else is 100. */
+/* The strength in the file's text: 10 to 400, anything else is 0. */
 static unsigned
 ds4_rumble_percent(const char *text)
 {
@@ -208,7 +211,7 @@ ds4_rumble_percent(const char *text)
         text++;
     for (; *text >= '0' && *text <= '9' && digits < 4; ++text, ++digits)
         value = value * 10u + (unsigned)(*text - '0');
-    return digits && value >= 10u && value <= 400u ? value : 100u;
+    return digits && value >= 10u && value <= 400u ? value : 0;
 }
 
 /* What the game wants of the served pad's motors, from its last request.
@@ -268,6 +271,20 @@ ds4_rumble_request(Ds4Rumble *r, const PoorDS4GameRumbleRelay *route, int read,
 
 #if defined(__PROSPERO__) || defined(POORDS4_DS4_RUMBLE_TEST)
 
+/* Returns 0 when there is no such file. */
+static int
+ds4_rumble_strength(unsigned *percent)
+{
+    FILE *file = fopen(DS4_HAPTICS_FILE, "r");
+    if (!file)
+        return 0;
+    char text[16] = {0};
+    (void)!fread(text, 1, sizeof text - 1, file);
+    fclose(file);
+    *percent = ds4_rumble_percent(text);
+    return 1;
+}
+
 static void
 ds4_rumble_start(void)
 {
@@ -277,15 +294,29 @@ ds4_rumble_start(void)
     }
     g_ds4_rumble.on = ds4_bt_writer_start();
     poords4_log("[PoorDS4] DS4 RUMBLE experimental writer started=%d\n", g_ds4_rumble.on);
-    FILE *file = g_ds4_rumble.on ? fopen(DS4_HAPTICS_FILE, "r") : NULL;
-    if (file) {
-        char text[16] = {0};
-        (void)!fread(text, 1, sizeof text - 1, file);
-        fclose(file);
-        g_ds4_rumble.haptics = ds4_rumble_percent(text);
-    }
+    unsigned percent;
+    if (g_ds4_rumble.on && ds4_rumble_strength(&percent))
+        g_ds4_rumble.haptics = percent ? percent : 100u;
     wireless_ds4_haptic_enable(g_ds4_rumble.haptics != 0);
     poords4_log("[PoorDS4] DS4 HAPTICS strength=%u%%\n", g_ds4_rumble.haptics);
+}
+
+/* Takes over another strength while a game runs. A file that is being written
+ * is empty for a moment or ends too early, so a number counts when it is there
+ * twice in a row, and a missing one changes nothing. */
+static void
+ds4_rumble_adjust(Ds4Rumble *r, uint64_t now)
+{
+    unsigned percent = 0;
+    if (now < r->haptics_look)
+        return;
+    r->haptics_look = now + DS4_HAPTICS_FILE_MS;
+    (void)ds4_rumble_strength(&percent);
+    if (percent && percent == r->haptics_seen && percent != r->haptics) {
+        r->haptics = percent;
+        poords4_log("[PoorDS4] DS4 HAPTICS strength=%u%% from now on\n", percent);
+    }
+    r->haptics_seen = percent;
 }
 
 /* Tells the game that its pad has haptics, or with route NULL that this is
@@ -355,12 +386,14 @@ ds4_rumble_haptics(Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes,
                 wireless_ds4_haptic_read(route->game_pid, route->game_args, &tap) != 0 ? 2 : 3;
     if (state != r->haptics_state)
         poords4_log("[PoorDS4] DS4 HAPTICS %s\n", state == 1 ? "off: not the game's only pad" :
-                    state == 2 ? "not available in this game" :
+                    state == 2 ? r->haptics_state == 3 ? "the game cannot be read any more" :
+                    "not available in this game" :
                     tap.state_hooks ? "ready, the game can ask about its pad" : "ready");
     r->haptics_state = state;
     ds4_rumble_connect(r, state == 3 && tap.state_hooks && r->pad && r->kind == DS4_RUMBLE_KNOWN ? route : NULL);
     if (state != 3)
         return;
+    ds4_rumble_adjust(r, now);
     for (unsigned i = 0; i < POORDS4_HAPTIC_PORTS; ++i) {
         HapPort *p = &r->port[i];
         const PoorDS4HapticPort *port = &tap.port[i];

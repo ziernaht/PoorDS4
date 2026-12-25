@@ -524,11 +524,31 @@ static int haptics_logged(void){
     game_begins(1);run_for(500);CHECK(times("HAPTICS audio")==3);
     ds4_rumble_stop();return 0;
 }
+static void write_strength(const char *text){FILE *f=fopen(DS4_HAPTICS_FILE,"w");fputs(text,f);fclose(f);}
+/* The strength is changed while the game runs. */
+static int strength(void){
+    write_strength("");CHECK(!ready(0x045));CHECK(logged("DS4 HAPTICS strength=100%"));
+    playing=1;game_begins(1);run_for(1500);int full=last().large;CHECK(full>200 && g_ds4_rumble.haptics==100);
+    write_strength("25\n");run_for(2300);
+    CHECK(g_ds4_rumble.haptics==25 && times("strength=25% from now on")==1 && last().large>45 && last().large<=45+(full-45)/4+1);
+    /* Half a file, none and no number: nothing changes, least of all to full strength. */
+    static const char *const odd[]={"","2","x","0","999"};
+    for(unsigned i=0;i<5;i++){write_strength(odd[i]);run_for(1250);CHECK(g_ds4_rumble.haptics==25);}
+    remove(DS4_HAPTICS_FILE);run_for(2300);CHECK(g_ds4_rumble.haptics==25 && last().large);
+    /* What is there for only one look does not count. */
+    write_strength("40");for(int i=0;i<200 && g_ds4_rumble.haptics_seen!=40;i++)run_for(10);
+    CHECK(g_ds4_rumble.haptics_seen==40);write_strength("400");run_for(700);CHECK(g_ds4_rumble.haptics==25);
+    run_for(1800);CHECK(g_ds4_rumble.haptics==400 && last().large==255 && times("from now on")==2);
+    /* Between games it is not looked at. The next one takes it. */
+    in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());write_strength("50");run_for(1500);CHECK(g_ds4_rumble.haptics==400);
+    game_begins(1);run_for(2500);CHECK(g_ds4_rumble.haptics==50);
+    ds4_rumble_stop();return 0;
+}
 /* Without the second switch the game's audio is not even looked at. */
 static int haptics_off(void){
     CHECK(!ready(0x045));CHECK(!haptic_on && logged("DS4 HAPTICS strength=0%"));
     tap.state_hooks=1;playing=1;game_begins(1);run_for(400);CHECK(!haptic_reads && !last().large && !tap.port[0].frames && !connects);
-    static const struct {const char *text;unsigned percent;} file[]={{"",100},{"60\n",60},{" 150",150},{"400",400},{"10",10},{"9",100},{"401",100},{"99999",100},{"x",100}};
+    static const struct {const char *text;unsigned percent;} file[]={{"",0},{"60\n",60},{" 150",150},{"400",400},{"10",10},{"9",0},{"401",0},{"99999",0},{"x",0}};
     for(unsigned i=0;i<sizeof file/sizeof file[0];i++)CHECK(ds4_rumble_percent(file[i].text)==file[i].percent);
     ds4_rumble_stop();return 0;
 }
@@ -1196,7 +1216,7 @@ static int denied(void){
 }
 int main(int argc,char **argv){
     static const struct {const char *name;int (*run)(void);} all[]={{"normal",normal},{"dualsense_joins",dualsense_joins},{"dualsense_busy",dualsense_busy},{"dualsense_only",dualsense_only},{"late_answer",late_answer},{"question",question},{"headset",headset},{"headset_at_rest",headset_at_rest},{"mode_reads",mode_reads},{"dies_in_vibration",dies_in_vibration},{"fifth_test",fifth_test},{"known_channel",known_channel},{"joins_late",joins_late},{"sound_while_asked",sound_while_asked},{"slower_while_asked",slower_while_asked},{"answers_quick",answers_quick},{"answers_late",answers_late},{"answers_shared",answers_shared},{"off",off},{"two",two},{"mixed",mixed},
-        {"quick",quick},{"pulses",pulses},{"unreadable",unreadable},{"haptics",haptics},{"asks",asks},{"haptics_logged",haptics_logged},{"haptics_off",haptics_off},{"units",units},{"control_next",control_next},{"control_apart",control_apart},{"control_far",control_far},{"control_refuses",control_refuses},{"control_refuses_both",control_refuses_both},{"silent_while_asked",silent_while_asked},{"control_silent",control_silent},{"dies_while_asked",dies_while_asked},{"dies_after_asking",dies_after_asking},{"leaves_while_asked",leaves_while_asked},{"answer_packets",answer_packets},{"lengths",lengths},{"microphone",microphone},{"sound_apart",sound_apart},{"interval_1",interval_1},{"interval_16",interval_16},{"interval_gaps",interval_gaps},{"interval_long",interval_long},
+        {"quick",quick},{"pulses",pulses},{"unreadable",unreadable},{"haptics",haptics},{"asks",asks},{"haptics_logged",haptics_logged},{"strength",strength},{"haptics_off",haptics_off},{"units",units},{"control_next",control_next},{"control_apart",control_apart},{"control_far",control_far},{"control_refuses",control_refuses},{"control_refuses_both",control_refuses_both},{"silent_while_asked",silent_while_asked},{"control_silent",control_silent},{"dies_while_asked",dies_while_asked},{"dies_after_asking",dies_after_asking},{"leaves_while_asked",leaves_while_asked},{"answer_packets",answer_packets},{"lengths",lengths},{"microphone",microphone},{"sound_apart",sound_apart},{"interval_1",interval_1},{"interval_16",interval_16},{"interval_gaps",interval_gaps},{"interval_long",interval_long},
         {"other_pad",other_pad},{"minimal",minimal},{"wrong_size",wrong_size},{"dropped",dropped},{"reader_hangs",reader_hangs},{"no_time",no_time},{"silent",silent},{"silent_end",silent_end},{"silent_look",silent_look},
         {"dies_after_reads",dies_after_reads},{"dies_after_test",dies_after_test},{"leaves_in_test",leaves_in_test},{"marvell_chip",marvell_chip},{"unknown_chip",unknown_chip},
         {"unknown_layout",unknown_layout},{"unknown_id",unknown_id},{"stuck",stuck},{"stuck_for_a_while",stuck_for_a_while},{"refused",refused},{"gone",gone},{"no_acl",no_acl},{"denied",denied}};
@@ -1217,17 +1237,18 @@ with tempfile.TemporaryDirectory(prefix="poords4-ds4-rumble-") as temporary:
     (root / "dev/usb").mkdir(parents=True)
     (root / "dev/usb/usb.h").write_text("#pragma once\n")
     (root / "dev/usb/usb_ioctl.h").write_text(USB_HEADER)
-    for name in ("on", "off", "haptics"):
+    for name in ("on", "off", "haptics", "strength"):
         (root / name).mkdir()
     (root / "on/ds4-rumble").touch()
     (root / "haptics/ds4-rumble").touch()
     (root / "haptics/ds4-haptics").write_text("80\n")
+    (root / "strength/ds4-rumble").touch()           # the case writes its own number
     (root / "off/ds4-haptics").touch()               # alone it does nothing
     (root / "check.c").write_text(PROGRAM.replace("@RELEASE@", RELEASE), encoding="utf-8")
     cc = os.environ.get("POORDS4_HOST_CC", "gcc")
     extra = os.environ.get("POORDS4_RUMBLE_TEST_CFLAGS", "").split()
     groups, frame, build_error = {}, None, ""
-    for name in ("on", "off", "haptics"):
+    for name in ("on", "off", "haptics", "strength"):
         built = subprocess.run([cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", *extra, "-I", str(root), "-I", str(payload),
                                 "-DPOORDS4_DATA_DIR=\"%s\"" % (root / name), str(root / "check.c"),
                                 "-o", str(root / (name + ".exe")), "-lpthread"], capture_output=True, text=True)
@@ -1235,7 +1256,7 @@ with tempfile.TemporaryDirectory(prefix="poords4-ds4-rumble-") as temporary:
     if not build_error:
         names = subprocess.run([str(root / "on.exe")], capture_output=True, text=True, check=True).stdout.split()
         # Each case is its own process: the writer runs once per process.
-        runs = {n: subprocess.Popen([str(root / ({"off": "off", "haptics": "haptics", "asks": "haptics", "haptics_logged": "haptics"}.get(n, "on") + ".exe")), n], text=True,
+        runs = {n: subprocess.Popen([str(root / ({"off": "off", "haptics": "haptics", "asks": "haptics", "haptics_logged": "haptics", "strength": "strength"}.get(n, "on") + ".exe")), n], text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in names}
         for n, process in runs.items():
             out, err = process.communicate(timeout=90)

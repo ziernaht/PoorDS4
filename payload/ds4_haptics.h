@@ -85,13 +85,24 @@ hap_root(uint32_t value)
     return result;
 }
 
-/* A sample as if the game played it at that strength. So a higher one also
- * lifts quiet effects above the gate. */
+/* The strength setting. Above 100 % it is as if the game were louder, which
+ * also lifts quiet effects above the gate. Below, every effect stays and its
+ * motor value comes closer to the least one that turns the motor: in GTA VI
+ * the full strength is too much, but the quiet effects are wanted. */
 static uint32_t
 hap_loud(uint32_t sample, unsigned percent)
 {
-    sample = sample * percent / 100u;
+    if (percent > 100u)
+        sample = sample * percent / 100u;
     return sample > 32767u ? 32767u : sample;
+}
+
+static int
+hap_soft(int value, unsigned percent)
+{
+    if (percent >= 100u || value <= HAP_START)
+        return value;
+    return HAP_START + (value - HAP_START) * (int)percent / 100;
 }
 
 /* A peak as a motor value: what is above the gate, to the power of 1.5 so
@@ -237,8 +248,8 @@ hap_convert(HapPort *p, const PoorDS4HapticPort *port, uint64_t now, unsigned pe
         large = only == 1 ? pair[0] : 0;
         small = only == 2 ? pair[1] : 0;
     }
-    p->values[0] = large;
-    p->values[1] = small;
+    p->values[0] = hap_soft(large, percent);
+    p->values[1] = hap_soft(small, percent);
 }
 
 /* What the game's side may read of a block, 0 to 2048 frames. Called with

@@ -430,6 +430,22 @@ static int feel(void){
     hz=50;
     before=0;level=.6;
     for(unsigned p=25;p<=200;p*=2){world(256,tone);w.percent=p;run_ms(1000);run_ms(500);CHECK(least[0]>before && least[0]>=HAP_START);before=least[0];}
+    /* A lower setting takes no effect away, however quiet it is, and makes a loud one much weaker. */
+    for(int i=2;i<=20;i++){
+        int full[2];level=i/20.;
+        for(int s=1;s<=3;s++){
+            sides=(unsigned)s;hz=i&1?50:160;
+            world(256,tone);run_ms(1000);run_ms(500);full[0]=least[0];full[1]=least[1];
+            for(unsigned p=10;p<100;p+=15){
+                world(256,tone);w.percent=p;run_ms(1000);run_ms(500);
+                for(int m=0;m<2;m++){
+                    int want=full[m]<=HAP_START?full[m]:HAP_START+(full[m]-HAP_START)*(int)p/100;
+                    CHECK(abs(least[m]-want)<=1 && (least[m]>0)==(full[m]>0));
+                }
+            }
+        }
+    }
+    sides=3;hz=50;
     /* The two sides in opposite phase are as strong as in the same. */
     level=.8;phase=M_PI;world(256,tone);run_ms(1000);run_ms(1000);CHECK(abs(least[0]-low_large)<=2);phase=0;
     /* One side alone: that side's motor alone. */
