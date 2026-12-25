@@ -20,8 +20,10 @@
  * The speed is in proportion to the level. How strong a speed feels is only
  * known from the motor test of ds4_rumble.h: on one DS4 the value 25 was felt
  * with either motor, and the small one was felt to be weaker than the large one
- * at the same values. The pad's own motion sensor is no help: what it told did
- * not grow with the value, and two runs did not agree.
+ * at the same values. In a second test, from 5 on, all were felt as well. The
+ * start stays at 25, with which GTA VI felt right at strength 25. The pad's own
+ * motion sensor is no help: what it told did not grow with the value, and two
+ * runs did not agree.
  *
  * CREDIT. From Raid-evel, who tried them at a console (branch
  * ds4-rumble-0.3.0): lows to the large motor and highs to the small one, the
@@ -41,7 +43,7 @@
 #include <string.h>
 
 #define HAP_GATE        2949    /* 9 % of full scale: below it nothing moves */
-#define HAP_START       25      /* the least value that is known to be felt */
+#define HAP_START       25      /* the least value; felt with either motor */
 #define HAP_LAG         19      /* of 256, each entry of 5.33 ms: how a motor follows */
 #define HAP_HOLD        9       /* entries: a peak counts for 48 ms, also half a slow wave */
 #define HAP_FADE        874     /* of 65536, each entry: 400 ms until a level counts as lasting */

@@ -59,9 +59,9 @@
   can be changed at any time. The console's screen shows the number that counts,
   and during a game it is felt once. A file with nearly the same name is found as
   well, and the newest counts.
-- On a console, changing the number during a game, the message on the screen, the
-  motor test and the fading have run. The lower start and the full highs have not
-  been tried there yet.
+- In the sixth haptics test `25` had all of GTA VI's effects and felt better than
+  before, so it stays the default. `5` was much softer and left some effects out,
+  as intended. In the motor test all values from 5 on were felt with both motors.
 
 ## v0.3.0
 

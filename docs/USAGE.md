@@ -244,10 +244,10 @@ What to expect:
   to what a DualSense would give. A DualSense gets the console's own answer.
 - On a console, both hooks have run in GTA VI on 13.60, and its effects were
   felt. Without the changed answer the game played silence. No other game has
-  been tested with this version. The motor test and the fading have run there
-  too. The lower start and the full highs have not yet. The split between the
-  motors, the threshold of 9 % and the rule for one side come from Raid-evel, who
-  tried them on 13.42.
+  been tested with this version. One player felt all effects of GTA VI at `25`
+  and found it a good strength. At `5` it was much softer, and some effects were
+  missing. The split between the motors, the threshold of 9 % and the rule for one
+  side come from Raid-evel, who tried them on 13.42.
 
 | Line | Meaning |
 | --- | --- |
