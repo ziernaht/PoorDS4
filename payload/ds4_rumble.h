@@ -19,7 +19,7 @@
  * can be changed at any time, and the console's screen shows what counts.
  *
  * With the word test in it, both motors are run at nine values each while a
- * game is open, for the player to count how many can be felt. */
+ * game is open, for the player to count those that can be felt. */
 #ifndef POORDS4_DS4_RUMBLE_H
 #define POORDS4_DS4_RUMBLE_H
 
@@ -50,9 +50,6 @@
  * place. The reader compares before it carries out a command. */
 enum { DS4_RUMBLE_REFUSED = -2, DS4_RUMBLE_OTHER, DS4_RUMBLE_UNKNOWN, DS4_RUMBLE_KNOWN };
 
-/* The DualShock 4 connection served by the writer. The writer can only tell
- * the pad's link by its input, so a connection is taken up only while it is
- * the only one. It is kept when another DualShock 4 joins later. */
 /* The motor test. */
 typedef struct {
     int wanted, done;           /* asked for, and over until the file says something else */
@@ -60,6 +57,9 @@ typedef struct {
     uint64_t began;             /* may be still to come */
 } Ds4Motors;
 
+/* The DualShock 4 connection served by the writer. The writer can only tell
+ * the pad's link by its input, so a connection is taken up only while it is
+ * the only one. It is kept when another DualShock 4 joins later. */
 typedef struct {
     int on, slot;               /* reader slot, -1: none */
     uint64_t session, epoch;
@@ -518,10 +518,13 @@ ds4_rumble_haptics_log(Ds4Rumble *r, const PoorDS4HapticTap *tap, uint64_t now)
                     "asked=%u said=0x%x/%u/%d result=0x%x changed=%u\n",
                     blocks - r->logged_blocks, recent * 100u / 32767u, recent * 1000u / 32767u % 10u,
                     levels[0], levels[1], levels[2], levels[3], levels[4], levels[5],
-                    (unsigned)(band[0] * 100u / entries / 32767u), (unsigned)(band[1] * 100u / entries / 32767u), r->strength,
+                    (unsigned)(band[0] * 100u / entries / 32767u),
+                    (unsigned)(band[1] * 100u / entries / 32767u), r->strength,
                     r->recent_haptic[0], r->recent_haptic[1],
-                    (unsigned)(value[0] / entries), (unsigned)(value[1] / entries), r->recent_plain[0], r->recent_plain[1], tap->asked, tap->said[0] & 0xFFFFu,
-                    (tap->said[0] >> 16) & 0xFFu, (int)(int16_t)tap->said[1], (unsigned)tap->said_result, tap->changed);
+                    (unsigned)(value[0] / entries), (unsigned)(value[1] / entries),
+                    r->recent_plain[0], r->recent_plain[1],
+                    tap->asked, tap->said[0] & 0xFFFFu, (tap->said[0] >> 16) & 0xFFu,
+                    (int)(int16_t)tap->said[1], (unsigned)tap->said_result, tap->changed);
     r->haptics_log = now + DS4_HAPTICS_LOG_MS;
     r->logged_blocks = blocks;
     r->recent_haptic[0] = r->recent_haptic[1] = 0;

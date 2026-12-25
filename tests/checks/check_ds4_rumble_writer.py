@@ -475,10 +475,10 @@ static int haptics(void){
     ds4_rumble_stop();CHECK(!last().large && last().ended);return 0;
 }
 /* GTA VI: the port is there and blocks come, but all of them are silent when
- * the console says that nothing is on it (the sixth console test). */
+ * the console says that nothing is on it. */
 static int asks(void){
     asks_first=1;CHECK(!ready(0x045));
-    /* As that build was: only listening. */
+    /* With the first hook alone: it listens, and there is nothing to hear. */
     playing=1;game_begins(1);run_for(600);
     CHECK(tap.port[0].frames==256 && !last().large && !tap.connect && !connects && logged("HAPTICS ready"));
     in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());run_for(100);
@@ -697,8 +697,8 @@ static int lengths(void){
     CHECK(at.reports==9 && at.microphone && at.pairs>=3 && at.pairs<=4 && at.interval_us==8000);
     return 0;
 }
-/* The console of the second test: the pad sends 0x13, with sound from its
- * microphone behind the buttons. It is found, and its microphone stays on. */
+/* Seen on 13.60: the pad sends 0x13, with sound from its microphone behind the
+ * buttons. It is found, and its microphone stays on. */
 static int microphone(void){
     chip.descriptor=marvell;chip.descriptor_size=sizeof marvell;chip.vendor=0x1286;chip.product=0x2059;chip.control=0x41;chip.input_channel=0x42;
     pad_id=0x13;input_every=8900;CHECK(!ready(0x001));
@@ -959,9 +959,9 @@ static int held(void){
     return p.buttons || p.analogButtons.l2 || p.analogButtons.r2 || p.touchData.fingers || p.leftStick.x!=128 || p.leftStick.y!=128 ||
         p.rightStick.x!=128 || p.rightStick.y!=128?-1:0;
 }
-/* What happened on the console in the fourth test: the pad's input ends in the
- * middle of a shot, the system goes on giving its last sample, and then the
- * player takes a DualSense. It shows up in the same place. */
+/* As it happened on a console: the pad's input ends in the middle of a shot, the
+ * system goes on giving its last sample, and then the player takes a DualSense.
+ * It shows up in the same place. */
 static int dualsense(int busy){
     CHECK(!ready(0x045));game_begins(1);run_for(100);CHECK(!ds4_rumble_input_ended(0));
     vibrate(0,90,30);run_for(150);CHECK(last().large==90);
@@ -1070,11 +1070,11 @@ static int dies_in_vibration(void){
     input_stopped=0;set_link(0x046,0x11,0);connect_pad(0,1);back();vibrate(0,80,0);run_for(150);
     CHECK(last().large==80 && last().handle==0x046);ds4_rumble_stop();return 0;
 }
-/* The fifth console test, with the numbers of its log. A headset is plugged
- * in, then a DualSense takes over, twice. When the DualShock 4 is back, its
- * reports hold sound under the old id at first. The console's channel numbers
- * go up and the pad's do not. The last time it answers nothing at all. */
-static int fifth_test(void){
+/* A session on 13.60, with the numbers of its log. A headset is plugged in, then
+ * a DualSense takes over, twice. When the DualShock 4 is back, its reports hold
+ * sound under the old id at first. The console's channel numbers go up and the
+ * pad's do not. The last time it answers nothing at all. */
+static int headset_and_dualsense(void){
     chip.descriptor=marvell;chip.descriptor_size=sizeof marvell;chip.vendor=0x1286;chip.product=0x2059;chip.control=0x41;chip.input_channel=0x42;
     chip.ends_input=1;input_every=1000;CHECK(!ready(0x001));game_begins(1);run_for(100);
     vibrate(0,164,164);run_for(150);CHECK(last().large==164 && last().channel==0x41);vibrate(0,0,0);run_for(800);
@@ -1116,8 +1116,8 @@ static int sound_while_asked(void){
     int once=harmless();set_input(0x046,0x13,8000);back();back();
     CHECK(harmless()<=once+1 && last().handle==0x046 && last().mode==0xA1);ds4_rumble_stop();return 0;
 }
-/* It sends more slowly from the first question on, as it did in the fifth test
- * on the console. Its answers are still seen. */
+/* It sends more slowly from the first question on, as it did on the console. Its
+ * answers are still seen. */
 static int slower_while_asked(void){
     chip.sound_bit=1;set_input(0x045,0x11,1500);connect_pad(0,1);ds4_rumble_start();while(!writes())run_for(1);
     set_input(0x045,0x13,8000);set_int(&chip.sound_bit,0);until_over();
@@ -1227,8 +1227,8 @@ static int silent_look(void){
     run_for(4000);CHECK(reads_begun()==reads && !logged("look=2"));
     input_stopped=0;run_for(1700);CHECK(reads_begun()>reads);ds4_rumble_stop();return 0;
 }
-/* What happened on the first console: the pad's input ends when the chip was
- * read. Nothing is written then, and never again. */
+/* As it happened on a console: the pad's input ends when the chip was read.
+ * Nothing is written then, and never again. */
 static int dies_after_reads(void){
     set_link(0x045,0x11,0);connect_pad(0,1);ds4_rumble_start();run_for(1600);CHECK(logged("look=1"));
     input_stopped=1;run_for(3000);
@@ -1253,7 +1253,7 @@ static int leaves_in_test(void){
     pad[0].s.connected=0;pad[0].s.epoch++;ds4_bt_writer_pad(0);run_for(100);int before=writes();run_for(1300);
     CHECK(writes()==before && !count() && chip.test[chip.tests-1].large==255 && g_btw.done && shown("rumble is off")==1);ds4_rumble_stop();return 0;
 }
-/* The chip of the first console. */
+/* The chip that this was tested with on a console. */
 static int marvell_chip(void){
     chip.descriptor=marvell;chip.descriptor_size=sizeof marvell;chip.vendor=0x1286;chip.product=0x2059;chip.control=0x41;chip.input_channel=0x42;
     CHECK(!ready(0x001));CHECK(logged("0.2=1286:2059/81/01\n"));
@@ -1306,7 +1306,7 @@ static int denied(void){
     CHECK(g_btw.done && !chip.opens && logged("0.2=1") && shown("not available")==1);ds4_rumble_stop();return 0;
 }
 int main(int argc,char **argv){
-    static const struct {const char *name;int (*run)(void);} all[]={{"normal",normal},{"dualsense_joins",dualsense_joins},{"dualsense_busy",dualsense_busy},{"dualsense_only",dualsense_only},{"late_answer",late_answer},{"question",question},{"headset",headset},{"headset_at_rest",headset_at_rest},{"mode_reads",mode_reads},{"dies_in_vibration",dies_in_vibration},{"fifth_test",fifth_test},{"known_channel",known_channel},{"joins_late",joins_late},{"sound_while_asked",sound_while_asked},{"slower_while_asked",slower_while_asked},{"answers_quick",answers_quick},{"answers_late",answers_late},{"answers_shared",answers_shared},{"off",off},{"two",two},{"mixed",mixed},
+    static const struct {const char *name;int (*run)(void);} all[]={{"normal",normal},{"dualsense_joins",dualsense_joins},{"dualsense_busy",dualsense_busy},{"dualsense_only",dualsense_only},{"late_answer",late_answer},{"question",question},{"headset",headset},{"headset_at_rest",headset_at_rest},{"mode_reads",mode_reads},{"dies_in_vibration",dies_in_vibration},{"headset_and_dualsense",headset_and_dualsense},{"known_channel",known_channel},{"joins_late",joins_late},{"sound_while_asked",sound_while_asked},{"slower_while_asked",slower_while_asked},{"answers_quick",answers_quick},{"answers_late",answers_late},{"answers_shared",answers_shared},{"off",off},{"two",two},{"mixed",mixed},
         {"quick",quick},{"pulses",pulses},{"unreadable",unreadable},{"haptics",haptics},{"asks",asks},{"haptics_logged",haptics_logged},{"strength",strength},{"motors",motors},{"haptics_off",haptics_off},{"units",units},{"control_next",control_next},{"control_apart",control_apart},{"control_far",control_far},{"control_refuses",control_refuses},{"control_refuses_both",control_refuses_both},{"silent_while_asked",silent_while_asked},{"control_silent",control_silent},{"dies_while_asked",dies_while_asked},{"dies_after_asking",dies_after_asking},{"leaves_while_asked",leaves_while_asked},{"answer_packets",answer_packets},{"lengths",lengths},{"microphone",microphone},{"sound_apart",sound_apart},{"interval_1",interval_1},{"interval_16",interval_16},{"interval_gaps",interval_gaps},{"interval_long",interval_long},
         {"other_pad",other_pad},{"minimal",minimal},{"wrong_size",wrong_size},{"dropped",dropped},{"reader_hangs",reader_hangs},{"no_time",no_time},{"silent",silent},{"silent_end",silent_end},{"silent_look",silent_look},
         {"dies_after_reads",dies_after_reads},{"dies_after_test",dies_after_test},{"leaves_in_test",leaves_in_test},{"marvell_chip",marvell_chip},{"unknown_chip",unknown_chip},

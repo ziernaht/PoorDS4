@@ -35,12 +35,12 @@ transfers. It covers the following behavior.
   channel numbers, a pad that refuses a report, answers nothing or falls silent
   meanwhile, and the start-up test. A DualSense that takes the DS4's place, and a
   microphone that the console turns on or off at rest, in a vibration, after a
-  connection or during the search. The seventh console test is replayed with the
-  numbers of its log. The system's own reads get their share of the packets.
+  connection or during the search. One session is replayed with the numbers of a
+  console's log. The system's own reads get their share of the packets.
   Every case fails if a report turns the microphone off more than a moment after
   the console turned it on, if the light bar is set, if a transfer is cancelled,
-  or if the chip is closed while one is pending. The model does not show how a real chip or the
-  system's driver reacts.
+  or if the chip is closed while one is pending. The model does not show how a
+  real chip or the system's driver reacts.
 - Optional haptics against a modeled game whose blocks end at a page that cannot
   be read: arguments passed on, block lengths of 256 to 2048 frames, games that
   send with gaps, audio in another format, hits, sides, and the end of an
@@ -49,11 +49,12 @@ transfers. It covers the following behavior.
   yes, as GTA VI does, with a second player, a DualSense in the DS4's place and
   the end of a session. The strength: hits from 8 to 150 ms, low and high, on
   one side and on both, are played on 18 modeled motors and must stay in
-  proportion. On a drive with the levels of the fourth console test the motors
-  must rest for half of the time at 25 and for two thirds at 5, and a hit must be
-  at least twice as fast as the road. The number's file changes during a game, is
-  half written, empty, gone, in another encoding, or there twice. The motor test
-  with a pad that leaves, and a game that ends meanwhile.
+  proportion. On a modeled drive, with the audio levels of a console's log, the
+  motors must be on for less than 60 % of the time at 25 and less than 33 % at 5,
+  and a hit must be more than twice as fast as the road. The number's file
+  changes during a game, is half written, empty, gone, in another encoding, or
+  there twice. The motor test with a pad that leaves, and a game that ends
+  meanwhile.
   `check_ds4_haptics.py --elf payload/PoorDS4.elf` runs the machine code of a
   built payload instead of a host build of the hook.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.

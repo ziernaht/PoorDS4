@@ -110,29 +110,28 @@ Known limits and risks:
 
 - It opens the console's Bluetooth chip beside the system's driver. This can
   stop every controller, DualSense included, until the console is restarted.
-  It happened on the first console test of this version (13.60, chip
-  `1286:2059`, a DS4 with the id `054c:05c4`): no vibration, and no controller
-  connected any more. The
-  branch it is based on reported three such cases, and one shutdown after rest
+  It happened once with an early build of this version (13.60), and three times
+  with the branch it is based on (13.42), which also saw one shutdown after rest
   mode. Save your game first and avoid rest mode while it is on.
-- The likely cause is that the writer cancelled reads that were still pending
-  in the chip. [BossQuickDock](https://github.com/ramalhoboss/BossQuickDock)
-  found and fixed the same failure that way. This version no longer cancels
-  anything, and looks for the channel on which the pad takes its commands. On
-  the same console the DS4 has vibrated since, in the test and in a game.
+- The likely cause on 13.60 was that the early build cancelled reads that were
+  still pending in the chip.
+  [BossQuickDock](https://github.com/ramalhoboss/BossQuickDock) found and fixed
+  the same failure that way. PoorDS4 no longer cancels anything, and it has not
+  happened on that console since. That is no proof for others.
 - A headset that is plugged in makes the console turn the DS4's microphone on, and
   each command from PoorDS4 carries that setting as well. Twice the DS4's input
   ended after commands with the old setting, until it connected again. So the
   setting is read from the pad before a command, at most about ten times a second.
-  In one test with an earlier version of this the DS4 went on working with a
-  headset. A headset plugged in during a vibration can still meet a few commands
-  with the old setting. If the DS4 stops then, connect it again.
+  Since then the DS4 went on working when a headset was plugged in. One plugged
+  in during a vibration can still meet a few commands with the old setting. If
+  the DS4 stops then, connect it again.
 - PS5s have different Bluetooth chips. Only `0e8d:3603` (MediaTek) and
   `1286:2059` (Marvell/NXP) are used. On any other, such as `0e8d:3605` in the
   PS5 Pro, rumble stays off.
-- Seen to vibrate: this version on 13.60, chip `1286:2059`, with a first model
-  DS4 (`054c:05c4`), and the original on 13.42, chip `0e8d:3603`, with a
-  CUH-ZCT2 class DS4 (`054c:09cc`).
+- Seen to vibrate: this version on one console on 13.60, chip `1286:2059`, with a
+  first model DS4 (`054c:05c4`). The branch it is based on did on 13.42, chip
+  `0e8d:3603`, with a CUH-ZCT2 class DS4 (`054c:09cc`); this version was not tried
+  with that chip.
 - The pad is recognized by its input, so rumble starts only while exactly one
   DS4 is connected. It stays with that pad when others join.
 - A DS4 whose microphone is on sends its input in a longer report, `0x12` to
@@ -204,25 +203,23 @@ the stronger value of each motor is used.
 A DualSense plays the road or the engine of a car softly in the background all
 the time. On a DS4 even a slow motor is easy to feel, so:
 
-- What lasts fades to about a third within half a second. A hit does not, and
-  stands out.
+- What lasts fades to about a third within a second. A hit does not, and stands
+  out.
 - What would need next to no speed is left out. A low number therefore also
   means that the motors run for less of the time.
 - The small motor (right) is weaker than the large one (left) at the same
   value. That is how a DS4 is built: its weight is smaller.
 
-These rules were tried on 18 modeled motors in `check_ds4_haptics.py`. The least
-value is 25 of 255, which was felt with either motor of one DS4. To find out
-what you can feel:
+The least value that an effect gets is 25 of 255. On one DS4 every value from 5
+on was felt with either motor. To find out what you can feel:
 
 1. Write the word `test` instead of a number into the file while a game is open
    and PoorDS4 has said that rumble is ready. Open the game's pause menu and
    hold the pad as usual.
 2. The screen announces nine vibrations from weak to strong with the large
    motor, and then nine with the small one. Count those that you feel. The
-   values are 5, 10, 15, 20, 25, 35, 60, 120 and 255, so the first ones may not
-   be felt. It takes about 45 seconds, and the game's own effects are not felt
-   meanwhile.
+   values are 5, 10, 15, 20, 25, 35, 60, 120 and 255. It takes about 45 seconds,
+   and the game's own effects are not felt meanwhile.
 3. Write a number into the file again to go on. The strength does not change
    during the test.
 
@@ -242,12 +239,9 @@ What to expect:
   (`sceAudioOut2PortGetState`), and play silence when it has none. GTA VI is one
   of them. While the DS4 is the game's only pad, PoorDS4 changes that one answer
   to what a DualSense would give. A DualSense gets the console's own answer.
-- On a console, both hooks have run in GTA VI on 13.60, and its effects were
-  felt. Without the changed answer the game played silence. No other game has
-  been tested with this version. One player felt all effects of GTA VI at `25`
-  and found it a good strength. At `5` it was much softer, and some effects were
-  missing. The split between the motors, the threshold of 9 % and the rule for one
-  side come from Raid-evel, who tried them on 13.42.
+- Tested with one game: GTA VI on 13.60. Without the changed answer it played
+  silence. One player found `25` a good strength; at `5` it was much softer, and
+  some effects were missing. No other game has been tested with this version.
 
 | Line | Meaning |
 | --- | --- |

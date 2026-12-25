@@ -11,66 +11,61 @@
  * (GPL-3.0-or-later): the chip is a USB device that can be opened beside the
  * system's driver through its ugen node with FreeBSD's USB_FS_* ioctls.
  *
- * Reported by Raid-evel on one PS5 on 13.42 (MediaTek 0e8d:3603 at
- * /dev/ugen0.2, DualShock 4 054c:09cc), and kept here unchanged:
+ * Found by Raid-evel on a PS5 on 13.42 (chip 0e8d:3603, DualShock 4
+ * 054c:09cc), and used here:
  *  - On that chip the first bulk OUT (0x01) does not take ACL data. It goes to
  *    the OUT numbered like the ACL IN (0x02 with 0x82).
- *  - The report goes out as SET_REPORT (0x52) on the control channel 0x40
- *    with its CRC seeded with 0xA2. As DATA on the interrupt channel it also
+ *  - The report goes out as SET_REPORT (0x52) on the pad's control channel,
+ *    with its CRC seeded with 0xA2. As DATA on the channel for input it also
  *    turns the motors, but the pad's speaker loses its sound.
- *  - Flags 0x03: motors and light bar. The light bar turns dim blue. (Not
- *    kept: 0x01 leaves the light bar as the console set it.)
- *  - Reading the chip takes packets from the system's own reads. Pads
- *    stopped answering until a restart on three occasions, cause unknown.
  *
- * NEVER CANCEL A TRANSFER. The first version here did, like the original: it
- * kept four reads pending and stopped them once the pad was found. On a PS5 on
- * 13.60 (ACL 0x81/0x01, DualShock 4 054c:05c4) the pad's input ended in that
- * moment, it did not vibrate, and no controller connected until a restart.
- * BossQuickDock by ramalhoboss (GPL-3.0) had the same failure and names the
- * reason: a transfer cancelled while the USB controller holds it leaves the
- * system's Bluetooth stuck until a restart. So USB_FS_STOP is not used, and the
- * chip is not closed while something is pending, since that cancels it too. A
- * read that is no longer wanted ends with the next packet and is not repeated.
- * That this was the cause on that console is likely, not proven. Since then the
- * same console and pad were read and written to and went on working. The pad did
- * not vibrate until its control channel was looked for (0x41 there, see below).
- * Now it does, in the test and in a game.
+ * Found on a PS5 on 13.60 (chip 1286:2059, DualShock 4 054c:05c4). None of it
+ * should be changed without a console to try it on:
+ *  - NEVER CANCEL A TRANSFER. When pending reads were stopped once the pad was
+ *    found, its input ended in that moment, and no controller connected until a
+ *    restart. BossQuickDock by ramalhoboss (GPL-3.0) had the same failure and
+ *    names the reason: a transfer cancelled while the USB controller holds it
+ *    leaves the system's Bluetooth stuck. So USB_FS_STOP is not used, and the
+ *    chip is not closed while something is pending, since that cancels it too. A
+ *    read that is no longer wanted ends with the next packet and is not
+ *    repeated. No controller was locked out like that since. That this was the
+ *    cause is likely, not proven.
+ *  - The pad's control channel is not always 0x40. It was 0x41 here, and what is
+ *    sent to another one is dropped without a word. So the pad is asked. The
+ *    console's own numbers go up with each connection, the pad's begin again: a
+ *    channel that was confirmed stays the first guess.
+ *  - The pad keeps its audio mode. The third byte of the output report sets it:
+ *    0x20 is no microphone, 0xA1 keeps it on (as in hbashton's DS4Windows fork;
+ *    no code was taken). The console turns it on by itself, for example when a
+ *    headset is plugged in, and the pad then sends longer reports with sound in
+ *    them. So it is read again before a report: see "the pad's audio mode".
  *
- * Different here, to touch the chip as little as possible:
- *  - Nothing is opened until exactly one DualShock 4 is connected.
- *  - Only the chips in btw_chips[] are used. PS5s have at least three.
- *  - The chip is read only to find the pad's link, one packet at a time: for
- *    400 ms and 40 packets at most, three tries at most per connection. And
- *    then while the pad is asked for its control channel: mostly for a quarter
- *    of a second, for about three when it does not answer.
- *    Then one packet more before a report, ten times a second at most and only
- *    while there is something to write: see "the pad's audio mode".
+ * To touch the chip as little as possible (reading it takes packets from the
+ * system's own reads, and Raid-evel lost all pads three times, cause unknown):
+ *  - Nothing is opened until exactly one DualShock 4 is connected, and only the
+ *    chips in btw_chips[] are used.
+ *  - The chip is read one packet at a time: to find the pad's link (400 ms and
+ *    40 packets at most, three tries), while the pad is asked for its control
+ *    channel (mostly a quarter of a second, about three when it does not
+ *    answer), and for one packet before a report, ten times a second at most
+ *    and only while there is something to write.
  *  - The first time, the writer waits after the reads, after the questions and
  *    after the test vibration. If the pad's input ends there, it stops for
  *    good, and the log tells what came before.
  *  - A report is written when a value changes by 5 % or more, then every
- *    200 ms while a motor turns, instead of every 16 ms.
- *  - The pad keeps the input rate it had. The report carries the interval at
- *    which the pad sends input, in ms, in the low 6 bits of its second byte
- *    (Linux, hid-playstation.c). A fixed 0xC8 sets 8 ms, 125 samples a
- *    second. Here the interval is measured before the first report and sent
- *    back unchanged. 8 is used only when it could not be measured.
- *  - The pad keeps its audio mode. With the microphone on it sends its input in
- *    a longer report together with the sound: 0x13 on the console above. The
- *    third byte of the output report sets that mode, so then 0xA1 goes back
- *    (as in hbashton's DS4Windows fork) and not 0x20, which has the
- *    microphone off. No code was taken. The console turns it on by itself, for
- *    example when a headset is plugged in, so it is read again and again.
- *  - The pad's control channel stays known when it comes back. The console's
- *    numbers go up with each connection (0x42, 0x48, 0x4E on the console
- *    above), the pad's began again: it was 0x41 each time that it answered.
+ *    200 ms while a motor turns.
  *  - Nothing is written while the pad sends no input. Packets for a link that
  *    dropped would pile up in the chip, which all controllers share. The
  *    system cannot count these packets, so it cannot hold them back.
  *  - After a failure the chip is not opened again.
  *  - The writer ends, and closes the chip, as soon as the supervisor sees
  *    sleep, shutdown or a stop request.
+ *
+ * Two more things stay as the console and the pad have set them: the light bar
+ * (flag 0x01, motors only), and how often the pad sends input. The low 6 bits
+ * of the report's second byte set that interval in ms (Linux,
+ * hid-playstation.c). It is measured before the first report and sent back
+ * unchanged; 8 is used only when it could not be measured.
  *
  * Threads. A stuck Bluetooth driver must not hold up controller input, so
  * only the writer's thread touches the chip and the main thread never waits
@@ -83,6 +78,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 #define BTW_FRAME_LEN  87       /* 4 ACL + 4 L2CAP + 1 HID header + 78 report */
 #define BTW_ECHO_LEN   12       /* 4 ACL + 4 L2CAP + 4 for the question */
@@ -132,7 +128,7 @@
 #define BTW_ASKED_MS   1000     /* and after the questions? */
 #define BTW_GIVE_UP_MS 2000
 
-/* ---- pure parts, also run on the host ---- */
+/* ---- reports and packets: no console calls ---- */
 
 /* CRC-32 (IEEE, reflected), carried on from crc. */
 static uint32_t
@@ -279,10 +275,11 @@ btw_full_length(uint8_t id)
     return id == 0x19 ? 548u : 79u + 64u * (id - 0x11u);
 }
 
-/* The pad's full input report, whatever its length: a 6-bit counter that goes up with each report
- * and a 16-bit clock in units of 16/3 us. The system reads the chip too, so
- * most reports are missing here, and the counter tells how many. More than 63
- * missing make the interval look longer, so the shortest one counts. */
+/* The pad's full input report, whatever its length, has a 6-bit counter that
+ * goes up with each report and a 16-bit clock in units of 16/3 us. The system
+ * reads the chip too, so most reports are missing here, and the counter tells
+ * how many. More than 63 missing make the interval look longer, so the shortest
+ * one counts. */
 static void
 btw_time(BtwSeen *seen, const uint8_t *report)
 {
@@ -310,9 +307,9 @@ btw_interval(const BtwSeen *seen)
     return ms > 62u ? 0 : ms;
 }
 
-/* Whether one of the pad's full reports belongs to its microphone. On the
- * console of these tests that was report 0x13 as a rule, and 0x11 with sound
- * and no buttons right after the pad had connected. */
+/* Whether one of the pad's full reports belongs to its microphone. On 13.60
+ * that was report 0x13 as a rule, and 0x11 with sound and no buttons right after
+ * the pad had connected. */
 static int
 btw_sound(const BtwSeen *seen)
 {
@@ -497,7 +494,6 @@ btw_wrote(BtwMotors *m, uint8_t large, uint8_t small, long now)
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <dev/usb/usb.h>
@@ -697,7 +693,8 @@ btw_chip_open(char *trail, size_t trail_size)
             memset(&dd, 0, sizeof dd);
             if (ioctl(fd, USB_GET_DEVICE_DESC, &dd) == 0)
                 memcpy(id, &dd, sizeof dd < sizeof id ? sizeof dd : sizeof id);
-            unsigned vendor = (unsigned)id[8] | (unsigned)id[9] << 8, product = (unsigned)id[10] | (unsigned)id[11] << 8;
+            unsigned vendor = (unsigned)id[8] | (unsigned)id[9] << 8;
+            unsigned product = (unsigned)id[10] | (unsigned)id[11] << 8;
             int known = btw_known_chip(vendor, product, g_btw_chip.ep_in, g_btw_chip.ep_out);
             used += (size_t)snprintf(trail + used, trail_size - used, "%s=%04x:%04x/%02x/%02x%s", nodes[k],
                                      vendor, product, g_btw_chip.ep_in, g_btw_chip.ep_out, known ? "" : "?");
@@ -935,7 +932,8 @@ btw_find_control(int handle, uint8_t mode, unsigned interval, BtwSeen *seen, uin
     for (int round = 0; round < BTW_ROUNDS && !found; ++round)
         for (unsigned i = 0; i < BTW_FIRST + BTW_CHANNELS && !found && btw_here(seen, pad); ++i) {
             BtwShape shape = btw_shape(i < BTW_FIRST ? first : 0x40u + i - BTW_FIRST, mode);
-            if ((i < BTW_FIRST || shape.channel != first) && btw_ask(handle, &shape, interval, seen, pad, BTW_ASKS, 1) &&
+            if ((i < BTW_FIRST || shape.channel != first) &&
+                btw_ask(handle, &shape, interval, seen, pad, BTW_ASKS, 1) &&
                 btw_ask(handle, &shape, interval, seen, pad, BTW_SURE, BTW_SURE_MIN))
                 found = shape.channel;
         }
@@ -990,17 +988,16 @@ btw_learn(int handle, uint8_t mode, unsigned interval, BtwSeen *seen, uint32_t p
     btw_post(NULL, "control=0x%x answer=%d answer_ps4=%d answers=%u from=0x%x echo=%d rejects=%u "
              "id=0x%02x here=%d serving=0x%x/0x%x mode=0x%02x flags=0x%02x ms=%ld",
              control, answer, answer_ps4, seen->answers, seen->answer_channel, seen->echo, seen->rejects,
-             seen->input_id, here, serve[0].channel, serve[1].channel, serve[0].mode, serve[0].flags, btw_now() - began);
+             seen->input_id, here, serve[0].channel, serve[1].channel, serve[0].mode, serve[0].flags,
+             btw_now() - began);
     return here ? groups : 0;
 }
 
 /* ---- the pad's audio mode ----
- * Each report carries it, and the console changes it by itself, for example
- * when a headset is plugged in. A report with the old mode turns it back. Twice
- * the pad's input ended when that happened, the second time within half a second
- * after ten such reports, and it stayed away until the pad connected again. In
- * the same session the mode was read before the first report after a rest, and
- * the pad went on. That it is the reason is likely, not proven. So one packet of
+ * Each report carries it, and the console changes it by itself. A report with
+ * the old mode turns it back. Twice the pad's input ended when that happened,
+ * until the pad connected again; it went on when the mode had been read before
+ * the report. That this is the reason is likely, not proven. So one packet of
  * the pad is read shortly before a report. That happens only while there is
  * something to write: a build of Raid-evel's read the chip on a timer, and in
  * one session with it the console lost every pad. */

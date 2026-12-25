@@ -11,28 +11,27 @@
  * background, and that all the time. A motor cannot: even a slow one is easy to
  * feel. In GTA VI at the wheel that made a steady rumble in which hits were
  * lost, at every strength. So:
- *  - What lasts fades to a part of its level within about half a second. A hit
- *    does not, and stands out.
+ *  - What lasts fades to 30 % of its level within a second or so. A hit does
+ *    not, and stands out.
  *  - What would need next to no speed is left out. So a lower strength also
  *    means that the motors run for less of the time.
  *  - A motor takes a while to get to its speed, about 70 ms are assumed here.
  *    While it is behind it gets a little more, and less while it is ahead.
  * The speed is in proportion to the level. How strong a speed feels is only
- * known from the motor test of ds4_rumble.h: on one DS4 the value 25 was felt
- * with either motor, and the small one was felt to be weaker than the large one
- * at the same values. In a second test, from 5 on, all were felt as well. The
- * start stays at 25, with which GTA VI felt right at strength 25. The pad's own
- * motion sensor is no help: what it told did not grow with the value, and two
- * runs did not agree.
+ * known from the motor test of ds4_rumble.h, with one DualShock 4: every value
+ * from 5 on was felt with either motor, and the small one was felt to be weaker
+ * than the large one at the same value. The least value used is 25; with it GTA
+ * VI felt right at strength 25. (The pad's own motion sensor was tried as a
+ * measure. What it told did not grow with the value.)
  *
  * CREDIT. From Raid-evel, who tried them at a console (branch
- * ds4-rumble-0.3.0): lows to the large motor and highs to the small one, the
- * gate, and one-sided effects on that side's motor. Their least value (45),
- * curve, held hits and starting push are not used any more.
+ * ds4-rumble-0.3.0, commits 696b2ea and 1034ddf, GPL-3.0-or-later): lows to
+ * the large motor and highs to the small one, the gate, and one-sided effects on
+ * that side's motor. Different here: the rules above, and the stronger side
+ * counts, not the mean of both, in which opposite phases cancel.
  *
- * Different here too: the stronger side counts, not the mean of both, in which
- * opposite phases cancel. And the length of a block is not only measured but
- * also proved from outside before the game's side reads that much.
+ * The length of a block is not only measured but also proved from outside
+ * before the game's side reads that much.
  *
  * No console calls in here; everything is checked on a computer. */
 #ifndef POORDS4_DS4_HAPTICS_H
@@ -152,7 +151,8 @@ static unsigned
 hap_class(uint32_t sample)
 {
     uint32_t percent = sample * 100u / 32767u;
-    return percent < 3u ? 0 : sample <= HAP_GATE ? 1u : percent < 20u ? 2u : percent < 40u ? 3u : percent < 70u ? 4u : 5u;
+    return percent < 3u ? 0 : sample <= HAP_GATE ? 1u : percent < 20u ? 2u :
+           percent < 40u ? 3u : percent < 70u ? 4u : 5u;
 }
 
 static void

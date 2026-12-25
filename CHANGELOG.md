@@ -2,66 +2,26 @@
 
 ## Unreleased
 
-- Experimental, off by default: write the game's two-motor vibration to the
-  DS4 over the console's Bluetooth link. Enabled by an empty
-  `/data/poords4/ds4-rumble`. See [usage](docs/USAGE.md#experimental-bluetooth-rumble)
-  for the risks. The first console test (13.60) failed: no vibration, and no
-  controller connected until a restart. Since then pending reads are no longer
-  cancelled, only known Bluetooth chips are used, and rumble turns itself off
-  when the pad stops answering during the start-up test. In the second test the
-  DS4 went on working but was not found, because it sent the longer report it
-  uses while its microphone is on. That report is recognized now. In the third
-  test the start-up test was written and both controllers went on working, but
-  the DS4 did not vibrate. The writer now asks the pad for its control channel
-  instead of assuming one. In the fourth test the DS4 vibrated, in the start-up
-  test and in a game. Its input ended when a USB headset was plugged in, the game
-  kept the last input for 17 seconds, and the DS4 did not connect again after a
-  DualSense had been used. Since then the game gets a pad with nothing pressed
-  when the DS4 falls silent, a DualSense is no longer taken for the DS4, and the
-  light bar is left alone. In the fifth test the DS4 went on working with a
-  headset and connected again after a DualSense, but it did not vibrate any more
-  after that: the commands went to a channel that follows the console's count of
-  connections, not the pad's. Now the channel that the pad has confirmed is kept,
-  its answers are also seen while its microphone is on, and the microphone's
-  setting is read before a command. In the sixth test the DS4 vibrated in GTA VI
-  while its microphone was on. Later it also vibrated again after a DualSense had
-  been used.
-- Experimental, off by default: turn a game's DualSense haptic audio into the
-  DS4's two motor speeds. Enabled by `/data/poords4/ds4-haptics` in addition to
-  the file above. See [usage](docs/USAGE.md#experimental-haptics). In the first
-  console test GTA VI on 13.60 played blocks on its haptic port, but nothing was
-  felt. The game asks the console whether the pad has haptics and plays silence
-  when it has none, as hadobedo read from its code (notes of FruityMusic). Now it
-  is told that it has, as long as the DS4 is its only pad. In the second console
-  test the console's own answer was indeed "no controller", GTA VI played audio
-  up to full strength, and its effects were felt on the DS4. The log shows how
-  strong the audio is while a game runs.
-- Haptics in proportion. In the third console test every strength was too much
-  in GTA VI, and `25` was not felt to be weaker than `100`. In the fourth test
-  the settings were certain to have arrived, `0` was silent, but there was still
-  no difference between `25` and `5`, and driving a car was too strong. The log
-  shows why: at the wheel an effect is above the threshold for about 70 % of the
-  time, and even a slow motor is easy to feel. Now a lasting effect fades to
-  about a third and a hit does not, what is too weak for the motors is left out,
-  and a motor gets only a small push at its start. In a model of that drive the
-  motors run for 50 % of the time at `25` and 23 % at `5`, instead of 75 %, and
-  at `25` a hit is 2.5 to 7 times as fast as the road.
-- A motor test: the word `test` in the haptics file plays nine values with each
-  motor, for the player to count. In the fifth haptics test all of them were
-  felt, down to the least, 25, while no effect had been given less than 45. So
-  effects start at 25 now, and the test at 5. The small motor was felt to be
-  weaker, so highs are not reduced any more. The pad's own motion sensor was
-  tried as well, but what it told did not grow with the value and differed from
-  run to run, so it is not used.
-- The number in the haptics file goes from 0 to 100 now, and 25 is used when
-  there is none. Before, a number below 10 at startup counted as 100. The game's
-  ordinary vibration follows it too; before, it always came at full strength. It
-  can be changed at any time. The console's screen shows the number that counts,
-  and during a game it is felt once. A file with nearly the same name is found as
-  well, and the newest counts.
-- In the sixth haptics test `25` had all of GTA VI's effects and felt better than
-  before, so it stays the default. `5` was much softer and left some effects out,
-  as intended. In the motor test all values from 5 on were felt with both motors.
+Everything here is experimental and off by default. It was tested on one
+console (13.60, chip `1286:2059`, first model DS4) with GTA VI. See
+[usage](docs/USAGE.md#experimental-bluetooth-rumble) for the risks and limits.
+
+- DS4 vibration. With an empty file `/data/poords4/ds4-rumble`, PoorDS4 writes
+  the game's ordinary two-motor vibration to the DS4 over the console's own
+  Bluetooth link. The pad is asked which channel takes its commands, and its
+  microphone setting, light bar and input rate stay as they are. When the pad
+  stops answering during the test at the start, rumble turns itself off.
+- DualSense haptics as DS4 vibration. With a file `/data/poords4/ds4-haptics` as
+  well, the haptic audio that a game plays for a DualSense is turned into the
+  DS4's two motor speeds. Lasting effects fade, so that hits stand out. A game
+  that asks whether its pad has haptics, as GTA VI does, is told that it has,
+  while the DS4 is its only pad.
+- The haptics file may hold a strength from 0 to 100; without a number it is 25.
+  It can be changed while a game runs, and the screen confirms it. The word
+  `test` starts a test of both motors.
+- While this is on, a DS4 that stops sending input gives the game a pad with
+  nothing pressed, instead of its last input for as long as the system repeats
+  it.
 
 ## v0.3.0
 

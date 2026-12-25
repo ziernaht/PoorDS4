@@ -570,8 +570,8 @@ static int proportion(void){
     }
     return 0;
 }
-/* At the wheel in GTA VI: how often the audio was how strong, from the log of
- * the fourth console test. A level lasts 0.2 s here, on average. */
+/* At the wheel in GTA VI: how often the audio was how strong, from a console's
+ * log. A level lasts 0.2 s here, on average. */
 static float road(double t,unsigned s){
     static const double share[]={6.8,20.2,25.5,25.5,10.4,11.6},upto[]={0,.03,.09,.2,.4,.7,1};
     (void)s;uint32_t slot=(uint32_t)(t*5),r=slot*2654435761u;r^=r>>15;r*=2246822519u;r^=r>>13;
