@@ -411,17 +411,17 @@ static void effect(unsigned percent){
 }
 static int feel(void){
     hz=50;level=.8;effect(100);int low_first=first[0],low_later=later[0];
-    CHECK(first[0]>200 && later[0]>80 && later[0]<100 && first[1]<first[0] && later[1]<later[0]);
-    hz=600;effect(100);CHECK(first[1]>150 && later[1]>65 && later[1]<90 && first[0]<first[1] && later[0]<later[1]);
-    /* The same level counts less when it is high. */
-    CHECK(first[1]<low_first-20 && later[1]<low_later);
+    CHECK(first[0]>200 && later[0]>65 && later[0]<90 && first[1]<first[0] && later[1]<later[0]);
+    hz=600;effect(100);CHECK(first[1]>200 && later[1]>65 && later[1]<90 && first[0]<first[1] && later[0]<later[1]);
+    /* High or low, the same level gives the same value. */
+    CHECK(abs(first[1]-low_first)<15 && abs(later[1]-low_later)<=3);
     /* Quiet: below the gate nothing moves. */
     hz=50;level=.07;effect(100);CHECK(!first[0] && !first[1] && !later[0]);
     level=.05;effect(100);CHECK(!first[0] && w.port.strongest>1500 && w.port.strongest<1700 && w.port.recent==w.port.strongest);
     /* Stronger audio, stronger motors. */
     int before[2]={0,0};
     for(int i=2;i<=10;i++){level=i/10.;effect(100);CHECK((first[0]>before[0] || first[0]==255) && later[0]>before[1]);before[0]=first[0];before[1]=later[0];}
-    CHECK(before[0]>=250 && before[1]>95 && before[1]<115);
+    CHECK(before[0]>=250 && before[1]>80 && before[1]<100);
     /* The setting: a hit is weaker with each lower number. What lasts is not
      * even there at 5 when it is of middle strength, and nothing is at 0. */
     static const unsigned setting[]={100,75,50,35,25,15,10,5,0};
@@ -431,8 +431,8 @@ static int feel(void){
             effect(setting[k]);
             CHECK((first[m]<last[0] || (first[m]==255 && last[0]==255)) && later[m]<=last[1] && (later[m]<last[1] || !later[m]));
             CHECK((first[m]>0)==(setting[k]>0) && later[m]<=first[m]);
-            if(setting[k]==25)CHECK(first[m]<=HAP_START+(25+13)*210/100 && later[m]>HAP_START && later[m]<65);
-            if(setting[k]==5)CHECK(first[m]<=HAP_START+(5+5)*210/100+1 && (i>4 || !later[m]));
+            if(setting[k]==25)CHECK(first[m]<=HAP_START+(25+13)*230/100 && later[m]>HAP_START && later[m]<50);
+            if(setting[k]==5)CHECK(first[m]<=HAP_START+(5+5)*230/100+1 && (i>4 || !later[m]));
             last[0]=first[m];last[1]=later[m];
         }
     }
@@ -463,8 +463,8 @@ static int feel(void){
     level=.6;run_ms(100);CHECK(peak[0]>before_small && !peak[1]);sides=3;hz=50;
     /* The game's ordinary vibration: GTA VI asks for 50 to 60 when a gear is changed. */
     CHECK(!hap_plain(0,100) && !hap_plain(255,0) && hap_plain(255,100)==255 && hap_plain(1,100)>=HAP_START);
-    for(int v=2;v<=255;v++)CHECK(hap_plain((uint8_t)v,100)>=hap_plain((uint8_t)(v-1),100) && hap_plain((uint8_t)v,25)<=98 && hap_plain((uint8_t)v,5)>=HAP_START);
-    CHECK(hap_plain(57,25)>60 && hap_plain(57,25)<75 && hap_plain(57,100)>125 && hap_plain(128,50)==hap_plain(255,50));
+    for(int v=2;v<=255;v++)CHECK(hap_plain((uint8_t)v,100)>=hap_plain((uint8_t)(v-1),100) && hap_plain((uint8_t)v,25)<=83 && hap_plain((uint8_t)v,5)>=HAP_START);
+    CHECK(hap_plain(57,25)>45 && hap_plain(57,25)<58 && hap_plain(57,100)>120 && hap_plain(128,50)==hap_plain(255,50));
     /* The classes of the log. */
     CHECK(hap_class(HAP_GATE)==1 && hap_class(HAP_GATE+1)==2);
     static const unsigned border[]={0,2,4,8,10,19,21,39,41,69,71,100};
@@ -479,8 +479,8 @@ static int feel(void){
     /* The two sides in opposite phase are as strong as in the same. */
     level=.8;phase=M_PI;effect(100);CHECK(abs(first[0]-low_first)<=3 && abs(later[0]-low_later)<=2);phase=0;
     /* One side alone: that side's motor alone. */
-    sides=1;effect(100);CHECK(first[0]>200 && later[0]>80 && !first[1] && !later[1]);
-    sides=2;effect(100);CHECK(first[1]>200 && later[1]>80 && !first[0] && !later[0]);
+    sides=1;effect(100);CHECK(first[0]>200 && later[0]>65 && !first[1] && !later[1]);
+    sides=2;effect(100);CHECK(first[1]>200 && later[1]>65 && !first[0] && !later[0]);
     sides=3;return 0;
 }
 /* A knock of 5 ms, at any place in a block and between two looks. */
@@ -505,28 +505,28 @@ static int stops(void){
     level=1;hz=50;
     for(unsigned l=0;l<4;l++){
         world(length[l],tone);w.sends=stops_at;limit=(int)(4000*48/length[l]);
-        run_ms(4000);CHECK(w.port.values[0]>90);
+        run_ms(4000);CHECK(w.port.values[0]>75);
         run_ms(140);CHECK(!w.port.values[0] && !w.port.values[1] && !w.port.motor[0].speed && !w.port.motor[1].speed && !w.port.motor[0].lasting);
         for(int i=0;i<HAP_HOLD*HAP_PEAKS;i++)CHECK(!w.port.peak[i/HAP_PEAKS][i%HAP_PEAKS]);
         run_ms(1000);CHECK(!peak[0] && !peak[1]);
         limit=1<<30;run_ms(150);CHECK(w.port.values[0]>190);     /* and goes on */
     }
     /* The supervisor was held up: it goes on with what is new. */
-    world(256,tone);run_ms(1000);w.look_ms+=2000;run_ms(2100);CHECK(w.port.values[0]>90);
+    world(256,tone);run_ms(1000);w.look_ms+=2000;run_ms(2100);CHECK(w.port.values[0]>75);
     /* A count that went back is no reason to go round the ring for minutes. */
-    w.port.head=tap->port[0].head+5;run_ms(300);CHECK(w.port.values[0]>90);
+    w.port.head=tap->port[0].head+5;run_ms(300);CHECK(w.port.values[0]>75);
     /* A new session finds the length that the last one set. */
     w.port=(HapPort){0};run_ms(200);CHECK(w.port.frames==256 && w.port.values[0]>170);
     return 0;
 }
 /* What motors would make of it: values are written 16 ms apart at least, and
- * the speed follows with that lag. Nobody has measured a DualShock 4's motors,
- * so several are tried: they turn from 20, 32 or 45 on, need 40 to 110 ms, and
- * in one half of them the speed grows less at the top. */
+ * the speed follows with that lag. Nobody has measured a DualShock 4's motors.
+ * The value 25 was felt with one, so they turn from 10, 18 or 25 on here, need
+ * 40 to 110 ms, and in one half of them the speed grows less at the top. */
 #define MOTORS 18
 static double speeds[MOTORS][2],most[MOTORS],mean[MOTORS],on_time;
 static void motors_play(double ms){
-    static const double from_value[]={20,32,45},lag[]={40,70,110};
+    static const double from_value[]={10,18,25},lag[]={40,70,110};
     static int now_at[2];static double wrote;double start=w.now_ms;
     memset(most,0,sizeof most);memset(mean,0,sizeof mean);on_time=0;
     if(wrote>w.now_ms || w.now_ms-wrote>1000){wrote=0;now_at[0]=now_at[1]=0;memset(speeds,0,sizeof speeds);}

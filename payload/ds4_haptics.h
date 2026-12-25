@@ -8,24 +8,25 @@
  * can be kept is when something happens, how strong it is and on which side.
  *
  * A DualSense plays fine textures, such as the road in a car, softly in the
- * background, and that all the time. A motor cannot: the slowest it can turn
- * is already strong. In GTA VI at the wheel that made a steady rumble in which
- * hits were lost, at every strength. So:
+ * background, and that all the time. A motor cannot: even a slow one is easy to
+ * feel. In GTA VI at the wheel that made a steady rumble in which hits were
+ * lost, at every strength. So:
  *  - What lasts fades to a part of its level within about half a second. A hit
  *    does not, and stands out.
- *  - What would need less than the slowest speed is left out. So a lower
- *    strength also means that the motors run for less of the time.
- *  - Highs count less: the fine buzz they are becomes a rattle.
+ *  - What would need next to no speed is left out. So a lower strength also
+ *    means that the motors run for less of the time.
  *  - A motor takes a while to get to its speed, about 70 ms are assumed here.
  *    While it is behind it gets a little more, and less while it is ahead.
- * The speed is in proportion to the level. How strong a speed feels is not
- * known. The motor test of ds4_rumble.h measures it with the pad's own sensor.
+ * The speed is in proportion to the level. How strong a speed feels is only
+ * known from the motor test of ds4_rumble.h: on one DS4 the value 25 was felt
+ * with either motor, and the small one was felt to be weaker than the large one
+ * at the same values. The pad's own motion sensor is no help: what it told did
+ * not grow with the value, and two runs did not agree.
  *
  * CREDIT. From Raid-evel, who tried them at a console (branch
  * ds4-rumble-0.3.0): lows to the large motor and highs to the small one, the
- * gate, the least value that turns a motor, and one-sided effects on that
- * side's motor. Their curve, held hits and starting push are not used any
- * more.
+ * gate, and one-sided effects on that side's motor. Their least value (45),
+ * curve, held hits and starting push are not used any more.
  *
  * Different here too: the stronger side counts, not the mean of both, in which
  * opposite phases cancel. And the length of a block is not only measured but
@@ -40,12 +41,11 @@
 #include <string.h>
 
 #define HAP_GATE        2949    /* 9 % of full scale: below it nothing moves */
-#define HAP_START       45      /* the least value at which a motor turns */
+#define HAP_START       25      /* the least value that is known to be felt */
 #define HAP_LAG         19      /* of 256, each entry of 5.33 ms: how a motor follows */
 #define HAP_HOLD        9       /* entries: a peak counts for 48 ms, also half a slow wave */
 #define HAP_FADE        874     /* of 65536, each entry: 400 ms until a level counts as lasting */
 #define HAP_KEPT        30      /* percent of a lasting level that stay */
-#define HAP_HIGHS       70      /* percent of the highs that count */
 #define HAP_PUSH        7864    /* of 65535, 12 %: the most that a motor gets on top */
 #define HAP_LEAST       655     /* 1 %: from here on a motor turns, */
 #define HAP_LEAST_ON    459     /* and until here it goes on */
@@ -188,9 +188,7 @@ hap_convert(HapPort *p, const PoorDS4HapticPort *port, uint64_t now, unsigned pe
             uint32_t all = hap_root(low[i] * low[i] + high[i] * high[i]);
             all = all > 32767u ? 32767u : all;
             most = all > most ? all : most;
-            high[i] = high[i] * HAP_HIGHS / 100u;
-            all = hap_root(low[i] * low[i] + high[i] * high[i]);
-            now_peak[HAP_LEFT + i] = (uint16_t)(all > 32767u ? 32767u : all);
+            now_peak[HAP_LEFT + i] = (uint16_t)all;
         }
         now_peak[HAP_LOW] = (uint16_t)(low[0] > low[1] ? low[0] : low[1]);
         now_peak[HAP_HIGH] = (uint16_t)(high[0] > high[1] ? high[0] : high[1]);

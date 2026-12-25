@@ -19,7 +19,7 @@
  * can be changed at any time, and the console's screen shows what counts.
  *
  * With the word test in it, both motors are run at nine values each while a
- * game is open, and the log tells how much the pad's own motion sensor shook. */
+ * game is open, for the player to count how many can be felt. */
 #ifndef POORDS4_DS4_RUMBLE_H
 #define POORDS4_DS4_RUMBLE_H
 
@@ -38,9 +38,7 @@
 #define DS4_HAPTICS_TEST    (-2)        /* the word test instead of a number */
 #define DS4_MOTORS_READ_MS  3000        /* before each half of the motor test: time to read */
 #define DS4_MOTORS_ON_MS    1200        /* each vibration of it, */
-#define DS4_MOTORS_EARLY_MS 300         /* of which the motor starts for so long */
-#define DS4_MOTORS_REST_MS  800         /* the pause after it, */
-#define DS4_MOTORS_STOP_MS  300         /* of which the motor stops for so long */
+#define DS4_MOTORS_REST_MS  800         /* and the pause after it */
 #define DS4_MOTORS_VALUES   9u
 #define DS4_RUMBLE_LOST_MS  1000u       /* after this its link may be another one */
 #define DS4_RUMBLE_PULSE_NS UINT64_C(40000000)      /* a pulse too short to be seen lasts this long */
@@ -55,18 +53,11 @@ enum { DS4_RUMBLE_REFUSED = -2, DS4_RUMBLE_OTHER, DS4_RUMBLE_UNKNOWN, DS4_RUMBLE
 /* The DualShock 4 connection served by the writer. The writer can only tell
  * the pad's link by its input, so a connection is taken up only while it is
  * the only one. It is kept when another DualShock 4 joins later. */
-/* The motor test: how much the pad shakes in each part of a step. */
-enum { DS4_EARLY, DS4_STEADY, DS4_QUIET, DS4_PARTS };
-
+/* The motor test. */
 typedef struct {
     int wanted, done;           /* asked for, and over until the file says something else */
     int step;                   /* 1 to 18, 0: not running */
     uint64_t began;             /* may be still to come */
-    uint64_t sample_at;         /* time of the last sample, and its values */
-    int part;                   /* the part it was in */
-    float last[6];              /* turning and acceleration */
-    double sum[DS4_PARTS][2];   /* squares of what changed from one sample to the next */
-    unsigned samples[DS4_PARTS];
 } Ds4Motors;
 
 typedef struct {
@@ -429,41 +420,8 @@ ds4_rumble_adjust(Ds4Rumble *r, uint64_t now)
     r->strength_seen = number;
 }
 
-static const uint8_t ds4_motors_values[DS4_MOTORS_VALUES] = {25, 35, 45, 60, 80, 110, 150, 200, 255};
-
-/* How much it shook in one part, in 1/10000 of the sensor's unit. what: 0
- * turning, 1 acceleration. */
-static unsigned
-ds4_motors_shook(const Ds4Motors *m, int part, int what)
-{
-    double square = m->samples[part] ? m->sum[part][what] / (2. * m->samples[part]) * 1e8 : 0;
-    return hap_root(square < 4e9 ? (uint32_t)square : UINT32_C(4000000000));
-}
-
-/* A sample of the pad during the test. The hand moves slowly and a motor fast:
- * only what changes from one sample to the next counts. */
-static void
-ds4_motors_sample(Ds4Motors *m, const ScePadData *pad, uint64_t now)
-{
-    if (!m->step || pad->timestamp == m->sample_at)
-        return;
-    int64_t at = (int64_t)(now - m->began);
-    int part = at < 0 ? -1 : at < DS4_MOTORS_EARLY_MS ? DS4_EARLY : at < DS4_MOTORS_ON_MS ? DS4_STEADY :
-               at < DS4_MOTORS_ON_MS + DS4_MOTORS_STOP_MS ? -1 : DS4_QUIET;
-    const float value[6] = {pad->velocity.x, pad->velocity.y, pad->velocity.z,
-                            pad->acceleration.x, pad->acceleration.y, pad->acceleration.z};
-    double square[2] = {0, 0};
-    for (unsigned i = 0; i < 6; ++i)
-        square[i / 3] += ((double)value[i] - m->last[i]) * ((double)value[i] - m->last[i]);
-    if (part >= 0 && part == m->part && m->sample_at && square[0] < 1e6 && square[1] < 1e6) {  /* no NaN either */
-        m->sum[part][0] += square[0];
-        m->sum[part][1] += square[1];
-        m->samples[part]++;
-    }
-    m->part = part;
-    m->sample_at = pad->timestamp;
-    memcpy(m->last, value, sizeof m->last);
-}
+/* From below what was ever felt to all there is. */
+static const uint8_t ds4_motors_values[DS4_MOTORS_VALUES] = {5, 10, 15, 20, 25, 35, 60, 120, 255};
 
 /* The motor test. Returns 1 while it runs, with the motor values to write.
  * ready: a game is open and the pad is served. now in ms. */
@@ -473,8 +431,8 @@ ds4_motors_turn(Ds4Motors *m, int ready, uint64_t now, uint8_t value[2])
     if (!m->step) {
         if (!m->wanted || !ready)
             return 0;
-        *m = (Ds4Motors){.done = 1, .step = 1, .part = -1, .began = now + DS4_MOTORS_READ_MS};
-        game_bridge_notify("PoorDS4: motor test 1 of 2, from weak to strong. How many of 9 vibrations do you feel?");
+        *m = (Ds4Motors){.done = 1, .step = 1, .began = now + DS4_MOTORS_READ_MS};
+        game_bridge_notify("PoorDS4: motor test 1 of 2, 9 vibrations from weak to strong. Count the ones you feel");
     } else if (!ready) {
         poords4_log("[PoorDS4] DS4 MOTORS test ended at step %d: no game, or no pad\n", m->step);
         game_bridge_notify("PoorDS4: motor test stopped");
@@ -482,24 +440,16 @@ ds4_motors_turn(Ds4Motors *m, int ready, uint64_t now, uint8_t value[2])
         return 0;
     }
     if ((int64_t)(now - m->began) >= DS4_MOTORS_ON_MS + DS4_MOTORS_REST_MS) {
-        unsigned level = ds4_motors_values[(unsigned)(m->step - 1) % DS4_MOTORS_VALUES];
-        int second = m->step > (int)DS4_MOTORS_VALUES;
-        poords4_log("[PoorDS4] DS4 MOTORS value=%u/%u samples=%u,%u,%u shaking=%u,%u,%u turning=%u,%u,%u\n",
-                    second ? 0 : level, second ? level : 0,
-                    m->samples[DS4_EARLY], m->samples[DS4_STEADY], m->samples[DS4_QUIET],
-                    ds4_motors_shook(m, DS4_EARLY, 1), ds4_motors_shook(m, DS4_STEADY, 1), ds4_motors_shook(m, DS4_QUIET, 1),
-                    ds4_motors_shook(m, DS4_EARLY, 0), ds4_motors_shook(m, DS4_STEADY, 0), ds4_motors_shook(m, DS4_QUIET, 0));
-        memset(m->sum, 0, sizeof m->sum);
-        memset(m->samples, 0, sizeof m->samples);
         m->began = now;
         if (++m->step > 2 * (int)DS4_MOTORS_VALUES) {
             m->step = 0;
-            game_bridge_notify("PoorDS4: motor test over. Please send the log");
+            game_bridge_notify("PoorDS4: motor test over. Write your number into the file again");
+            poords4_log("[PoorDS4] DS4 MOTORS test done\n");
             return 0;
         }
         if (m->step == (int)DS4_MOTORS_VALUES + 1) {
             m->began += DS4_MOTORS_READ_MS;
-            game_bridge_notify("PoorDS4: motor test 2 of 2, the other motor. How many of 9 vibrations do you feel?");
+            game_bridge_notify("PoorDS4: motor test 2 of 2, the other motor. Count again from 1");
         }
     }
     int second = m->step > (int)DS4_MOTORS_VALUES;
@@ -641,7 +591,6 @@ ds4_rumble_listen(Ds4Rumble *r, uint64_t now)
     if (r->slot < 0 || wireless_ds4_remote_reader_read_slot(r->reader_pid, r->reader_args,
             (unsigned)r->slot, &pad, sizeof pad, &seq) != 0)
         return;
-    ds4_motors_sample(&r->motors, &pad, now);
     int before = r->silent, other = r->inputs && pad.count != r->count;
     r->count = pad.count;
     /* Another connection: the old link may be gone, not a word to it. */

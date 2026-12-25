@@ -257,7 +257,6 @@ static int refusals;                             /* commands sent while one was 
 static int input_unreadable,input_constant,game_unreadable,feeding;
 static pthread_mutex_t game_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint64_t input_time;
-static float (*shaking)(void);                   /* how much the pad moves in the hand */
 static long ack_delay=5;
 static struct {uint64_t generation;int enabled;PoorDS4GameOutputCommand command;uint64_t published;} game[4];
 int wireless_ds4_reader_rumble_status_slot(pid_t p,intptr_t a,unsigned slot,PoorDS4RumbleStatus *out){
@@ -273,7 +272,6 @@ int wireless_ds4_remote_reader_read_slot(pid_t p,intptr_t a,unsigned slot,void *
     (void)p;(void)a;ScePadData d;memset(&d,0,sizeof d);if(input_unreadable || !pad[slot].present)return -1;
     if(!input_stopped)input_time=now_ns()/1000;
     d.connected=(uint8_t)pad[slot].s.connected;d.count=pad[slot].count;d.timestamp=input_constant?0:input_time;*seq=1;
-    if(shaking){static int way;way=!way;d.acceleration.y=1.f+(way?1:-1)*shaking();d.velocity.z=(way?1:-1)*shaking()/2;}
     memcpy(out,&d,size<sizeof d?size:sizeof d);return 0;
 }
 int wireless_ds4_reader_rumble_submit_slot(pid_t p,intptr_t a,unsigned slot,uint8_t large,uint8_t small,const PoorDS4RumbleStatus *b,uint64_t *seq){
@@ -445,35 +443,35 @@ static int haptics(void){
     CHECK(!ready(0x045));CHECK(haptic_on && logged("DS4 HAPTICS strength=80 file=ds4-haptics files=1") && shown("DS4 rumble strength 80 of 100")==1);
     playing=1;run_for(200);CHECK(!last().large && !tap.port[0].frames);     /* no session yet */
     game_begins(1);run_for(300);
-    CHECK(tap.port[0].frames==256 && last().large>80 && logged("HAPTICS ready"));
+    CHECK(tap.port[0].frames==256 && last().large>65 && logged("HAPTICS ready"));
     /* A steady effect is written as seldom as a steady vibration. */
     int steady=count();run_for(1000);CHECK(count()-steady<=23);
     /* The stronger of both, each motor for itself. */
-    loudness=.2f;run_for(300);int quiet=last().large,quiet_small=last().small;CHECK(quiet>45 && quiet<60 && quiet_small<60);
+    loudness=.2f;run_for(600);int quiet=last().large,quiet_small=last().small;CHECK(quiet>27 && quiet<40 && quiet_small<60);
     vibrate(0,255,0);run_for(100);CHECK(last().large==hap_plain(255,80) && last().small<60);
-    vibrate(0,1,250);run_for(150);CHECK(last().small==hap_plain(250,80) && abs(last().large-quiet)<12);
-    vibrate(0,0,0);run_for(150);CHECK(abs(last().large-quiet)<12 && abs(last().small-quiet_small)<12);
+    vibrate(0,1,250);run_for(150);CHECK(last().small==hap_plain(250,80) && abs(last().large-quiet)<6);
+    vibrate(0,0,0);run_for(150);CHECK(abs(last().large-quiet)<6 && abs(last().small-quiet_small)<12);
     loudness=.9f;run_for(200);
     /* The menu in front, while the game's audio goes on behind it. */
     for(int i=0;i<4;i++)routes[i].muted=1;
     run_for(120);CHECK(!last().large && !last().small);run_for(500);int before=count();run_for(300);CHECK(count()==before);
     for(int i=0;i<4;i++){routes[i].muted=0;routes[i].resume_after=now_ns();}
-    run_for(100);CHECK(last().large>80);
+    run_for(100);CHECK(last().large>65);
     /* The console's own vibration call fails: the writer does not need it. */
-    poords4_game_rumble_fail(&routes[0],1);run_for(400);CHECK(last().large>80 && !routes[0].enabled);
+    poords4_game_rumble_fail(&routes[0],1);run_for(400);CHECK(last().large>65 && !routes[0].enabled);
     /* A second player: whose audio it is cannot be told. */
     status.slots[1].active=1;run_for(120);CHECK(!last().large && logged("not the game's only pad"));
     int reads=haptic_reads;run_for(100);CHECK(haptic_reads==reads);
-    status.slots[1].active=0;run_for(120);CHECK(last().large>80);
+    status.slots[1].active=0;run_for(120);CHECK(last().large>65);
     /* The pad drops off; the game cannot be read; it stops playing. */
-    input_stopped=1;run_for(400);before=count();run_for(200);CHECK(count()==before);input_stopped=0;run_for(200);CHECK(last().large>80);
-    haptic_unreadable=1;run_for(120);CHECK(!last().large);haptic_unreadable=0;run_for(120);CHECK(last().large>80);
+    input_stopped=1;run_for(400);before=count();run_for(200);CHECK(count()==before);input_stopped=0;run_for(200);CHECK(last().large>65);
+    haptic_unreadable=1;run_for(120);CHECK(!last().large);haptic_unreadable=0;run_for(120);CHECK(last().large>65);
     playing=0;run_for(250);CHECK(!last().large && !last().small);
-    playing=1;run_for(100);CHECK(last().large>80);
+    playing=1;run_for(100);CHECK(last().large>65);
     /* The end of the session, and the next one. */
     in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());run_for(100);CHECK(!last().large);
     CHECK(logged("HAPTICS session port=0x60002 frames=256") && !g_ds4_rumble.port[0].handle);
-    game_begins(1);run_for(300);CHECK(last().large>80);
+    game_begins(1);run_for(300);CHECK(last().large>65);
     ds4_rumble_stop();CHECK(!last().large && last().ended);return 0;
 }
 /* GTA VI: the port is there and blocks come, but all of them are silent when
@@ -486,15 +484,15 @@ static int asks(void){
     in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());run_for(100);
     /* With the second hook the game is told, once, and plays. */
     tap.state_hooks=1;game_begins(1);run_for(600);
-    CHECK(tap.connect==1 && connects==1 && last().large>80 && logged("the game can ask") && logged("told that its pad has haptics"));
+    CHECK(tap.connect==1 && connects==1 && last().large>65 && logged("the game can ask") && logged("told that its pad has haptics"));
     /* Behind the menu it stays so: nothing moves, and no new question of what is there. */
     for(int i=0;i<4;i++)routes[i].muted=1;
     run_for(300);CHECK(!last().large && tap.connect && connects==1);
     for(int i=0;i<4;i++){routes[i].muted=0;routes[i].resume_after=now_ns();}
-    run_for(150);CHECK(last().large>80);
+    run_for(150);CHECK(last().large>65);
     /* A second player: the console's own answer, until the DS4 is alone again. */
     status.slots[1].active=1;run_for(200);CHECK(!tap.connect && !last().large && connects==2 && logged("told what the console says"));
-    status.slots[1].active=0;run_for(300);CHECK(tap.connect && last().large>80 && connects==3);
+    status.slots[1].active=0;run_for(300);CHECK(tap.connect && last().large>65 && connects==3);
     /* The DS4 goes. A DualSense comes in its place: the console knows that one. */
     connect_pad(0,0);run_for(500);CHECK(!tap.connect && !haptics_wanted);
     set_link(0,0x11,0);pad[0].dualsense=1;connect_pad(0,1);run_for(1500);
@@ -507,11 +505,11 @@ static int asks(void){
     console_output=4;run_for(100);CHECK(haptics_wanted && !tap.connect);
     /* And back, in the same session. */
     console_output=0;pad[0].dualsense=0;set_link(0x046,0x11,0);connect_pad(0,1);back();run_for(500);
-    CHECK(tap.connect && last().large>80 && last().handle==0x046);
+    CHECK(tap.connect && last().large>65 && last().handle==0x046);
     /* A game that cannot be written to is tried again, without a word each time. */
     status.slots[1].active=1;run_for(200);connect_fails=1;status.slots[1].active=0;
     int lines=n_logs,before=connects;run_for(500);CHECK(!tap.connect && connects>before+10 && n_logs<=lines+2);
-    connect_fails=0;run_for(300);CHECK(tap.connect && last().large>80);
+    connect_fails=0;run_for(300);CHECK(tap.connect && last().large>65);
     /* The end of the session: the game may go on without PoorDS4. */
     in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());run_for(100);CHECK(!tap.connect && !last().large && !g_ds4_rumble.told_pid);
     ds4_rumble_stop();return 0;
@@ -530,7 +528,7 @@ static int haptics_logged(void){
      * it falls, or silent in the beginning. */
     CHECK(at[3]>500 && at[4]>500 && !at[5] && at[0]+at[1]+at[2]<100 && at[3]+at[4]+at[0]<=blocks && at[3]+at[4]+100>=blocks);
     /* On average: the lows at 25 %, and the motors far below their most. */
-    CHECK(band[0]>=20 && band[0]<=27 && band[1]>=5 && band[1]<=40 && average[0]>45 && average[0]<60 && average[1]<=average[0]+10);
+    CHECK(band[0]>=20 && band[0]<=27 && band[1]>=5 && band[1]<=40 && average[0]>28 && average[0]<42 && average[1]>average[0] && average[1]<=average[0]+25);
     /* Each line is about the time since the last one. */
     playing=0;run_for(200);g_ds4_rumble.haptics_log=1;run_for(100);CHECK(times("HAPTICS audio")==2 && !logged("strongest=0.0%"));
     g_ds4_rumble.haptics_log=1;run_for(100);CHECK(times("HAPTICS audio")==3 && logged("blocks=0 strongest=0.0% levels=0,0,0,0,0,0 bands=0/0% strength=80 motors=0/0 average=0/0 vibration=0/0"));
@@ -544,7 +542,7 @@ static void write_strength(const char *name,const char *text,size_t size){
 }
 #define FILE_SAYS(name,text) write_strength(name,text,sizeof text-1)
 /* What a lasting tone of that loudness makes of the large motor. */
-static int about(int value,unsigned percent){return abs(value-(int)(45+210*(.9-.09)/.91*.3*percent/100))<=3;}
+static int about(int value,unsigned percent){return abs(value-(int)(25+230*(.9-.09)/.91*.3*percent/100))<=3;}
 /* The strength is changed at any time, and what counts is on the screen. */
 static int strength(void){
     FILE_SAYS("ds4-haptics","");CHECK(!ready(0x045));
@@ -586,28 +584,19 @@ static int strength(void){
     FILE_SAYS("ds4-haptics","50");run_for(2500);CHECK(g_ds4_rumble.strength==50 && !last().large && writes()<=before+3);
     ds4_rumble_stop();return 0;
 }
-/* The pad moves more, the faster a motor turns; a hand is never quite still. */
-static float in_a_hand(void){Report l=last();return .01f+(l.large>40?l.large/1000.f:0)+(l.small>40?l.small/2000.f:0);}
 /* The word test instead of a number: both motors, one after the other. */
 static int motors(void){
-    shaking=in_a_hand;FILE_SAYS("ds4-haptics","Test\r\n");CHECK(!ready(0x045));
+    FILE_SAYS("ds4-haptics","Test\r\n");CHECK(!ready(0x045));
     CHECK(g_ds4_rumble.strength==25 && shown("strength 25 of 100, motor test follows in a game")==1);
     run_for(2300);CHECK(!last().large && !shown("motor test 1"));
     /* Time to read first. The game goes on, and is not felt. */
     playing=1;game_begins(1);run_for(2500);vibrate(0,200,200);
     CHECK(shown("motor test 1 of 2")==1 && !last().large && !last().small);
-    run_for(1100);CHECK(last().large==25 && !last().small);
+    run_for(1100);CHECK(last().large==5 && !last().small);
     run_for(1300);CHECK(!last().large && !last().small);
-    run_for(700);CHECK(last().large==35 && !last().small);
-    run_for(2000);CHECK(last().large==45 && !last().small);
+    run_for(700);CHECK(last().large==10 && !last().small);
+    run_for(2000);CHECK(last().large==15 && !last().small);
     run_for(1300);
-    /* What was measured: nothing moved at 35, at 45 it did, and not in the pause. */
-    int value,early,steady_n,quiet_n,start,steady,quiet,lines=0;
-    for(int i=0;i<n_logs;i++){const char *l=strstr(logs[i],"MOTORS value=");
-        if(!l)continue;
-        CHECK(sscanf(l,"MOTORS value=%d/0 samples=%d,%d,%d shaking=%d,%d,%d turning=",&value,&early,&steady_n,&quiet_n,&start,&steady,&quiet)==7);
-        CHECK(value==(lines?35:25) && early>15 && steady_n>60 && quiet_n>30 && steady>=130 && steady<=145 && quiet>=130 && quiet<=145);lines++;}
-    CHECK(lines==2);
     /* The pad goes: it ends, and does not begin again by itself. */
     connect_pad(0,0);run_for(500);CHECK(shown("motor test stopped")==1 && logged("test ended at step 3"));
     connect_pad(0,1);back();run_for(3000);CHECK(shown("motor test 1 of 2")==1 && last().large);
@@ -623,31 +612,18 @@ static int motors(void){
     in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());run_for(200);CHECK(shown("motor test stopped")==3 && !last().large);
     ds4_rumble_stop();
     /* All of it, on a clock of its own. */
-    static const uint8_t want[]={25,35,45,60,80,110,150,200,255};
-    Ds4Motors m={.wanted=1};uint8_t v[2]={9,9};int screens=n_screens,logs_before=n_logs,on=0,steps=0;ScePadData d={0};
+    static const uint8_t want[]={5,10,15,20,25,35,60,120,255};
+    Ds4Motors m={.wanted=1};uint8_t v[2]={9,9};int screens=n_screens,logs_before=n_logs,on=0,steps=0;
     CHECK(!ds4_motors_turn(&m,0,999,v) && v[0]==9);
     uint64_t t=1000,end=0,first=0;
     for(;t<100000 && !end;t+=4){
         int runs=ds4_motors_turn(&m,1,t,v);if(!runs){end=t;break;}
         CHECK(!v[0] || !v[1]);int now=v[0]+v[1];
         if(now && !on){if(!first)first=t;CHECK(now==want[steps%9] && (steps<9)==!!v[0]);steps++;}
-        on=now;float a=(t/4&1?1:-1)*(now>40?now/1000.f:0);d.timestamp=t;d.acceleration.x=a;d.velocity.y=a*2;ds4_motors_sample(&m,&d,t);
-        ds4_motors_sample(&m,&d,t);                         /* the same one twice counts once */
+        on=now;
     }
     CHECK(steps==18 && first>=4000 && first<4010 && end>=1000+2*3000+18*2000 && end<1000+2*3000+18*2000+200 && !m.step && m.done && !m.wanted && !v[0] && !v[1]);
-    CHECK(n_screens==screens+3 && shown("motor test 2 of 2")==1 && shown("motor test over")==1 && n_logs==logs_before+18);
-    /* Differences of twice that from one sample to the next, by the root of 2. */
-    for(int i=0;i<18;i++){
-        int l,s,n[3],shake[3],turn[3],w=want[i%9],expect=w>40?(int)(w*14.142):0;
-        CHECK(sscanf(strstr(logs[logs_before+i],"MOTORS"),"MOTORS value=%d/%d samples=%d,%d,%d shaking=%d,%d,%d turning=%d,%d,%d",
-            &l,&s,&n[0],&n[1],&n[2],&shake[0],&shake[1],&shake[2],&turn[0],&turn[1],&turn[2])==11);
-        CHECK((i<9?l:s)==w && !(i<9?s:l) && n[0]==74 && n[1]==224 && n[2]==124);
-        CHECK(abs(shake[1]-expect)<=2+expect/100 && abs(turn[1]-2*expect)<=4+expect/50 && !shake[2] && !turn[2]);
-    }
-    /* A sensor that says nonsense is left out. */
-    m=(Ds4Motors){.step=1,.part=-1,.began=1000};
-    for(int i=0;i<50;i++){d.timestamp=5000+i;d.acceleration.x=i%5?1.f:i%2?NAN:INFINITY;ds4_motors_sample(&m,&d,1400+i);}
-    CHECK(m.samples[DS4_STEADY]>=25 && m.samples[DS4_STEADY]<=35 && !ds4_motors_shook(&m,DS4_STEADY,1) && !ds4_motors_shook(&m,DS4_EARLY,1));
+    CHECK(n_screens==screens+3 && shown("motor test 2 of 2")==1 && shown("motor test over")==1 && n_logs==logs_before+1 && logged("MOTORS test done"));
     return 0;
 }
 /* Without the second switch the game's audio is not even looked at. */

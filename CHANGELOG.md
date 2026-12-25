@@ -24,7 +24,8 @@
   connections, not the pad's. Now the channel that the pad has confirmed is kept,
   its answers are also seen while its microphone is on, and the microphone's
   setting is read before a command. In the sixth test the DS4 vibrated in GTA VI
-  while its microphone was on. The return after a DualSense is not tested yet.
+  while its microphone was on. Later it also vibrated again after a DualSense had
+  been used.
 - Experimental, off by default: turn a game's DualSense haptic audio into the
   DS4's two motor speeds. Enabled by `/data/poords4/ds4-haptics` in addition to
   the file above. See [usage](docs/USAGE.md#experimental-haptics). In the first
@@ -40,24 +41,27 @@
   the settings were certain to have arrived, `0` was silent, but there was still
   no difference between `25` and `5`, and driving a car was too strong. The log
   shows why: at the wheel an effect is above the threshold for about 70 % of the
-  time, and the motors' slowest speed already feels strong. Now a lasting effect
-  fades to about a third and a hit does not, what is too weak for the motors is
-  left out, highs count for less, and a motor gets only a small push at its
-  start. In a model of that drive the motors run for 50 % of the time at `25`
-  and 23 % at `5`, instead of 75 %, and at `25` a hit is 2.3 to 6.8 times as
-  fast as the road, instead of 1.5 to 3 times.
-- A motor test: the word `test` in the haptics file plays nine strengths with
-  each motor and logs what the pad's own motion sensor noticed.
+  time, and even a slow motor is easy to feel. Now a lasting effect fades to
+  about a third and a hit does not, what is too weak for the motors is left out,
+  and a motor gets only a small push at its start. In a model of that drive the
+  motors run for 50 % of the time at `25` and 23 % at `5`, instead of 75 %, and
+  at `25` a hit is 2.5 to 7 times as fast as the road.
+- A motor test: the word `test` in the haptics file plays nine values with each
+  motor, for the player to count. In the fifth haptics test all of them were
+  felt, down to the least, 25, while no effect had been given less than 45. So
+  effects start at 25 now, and the test at 5. The small motor was felt to be
+  weaker, so highs are not reduced any more. The pad's own motion sensor was
+  tried as well, but what it told did not grow with the value and differed from
+  run to run, so it is not used.
 - The number in the haptics file goes from 0 to 100 now, and 25 is used when
   there is none. Before, a number below 10 at startup counted as 100. The game's
   ordinary vibration follows it too; before, it always came at full strength. It
-  can be changed at any time.
-  The console's screen shows the number that counts, and during a game it is
-  felt once. A file with nearly the same name is found as well, and the newest
-  counts.
-- On a console, changing the number during a game and the message on the screen
-  work. The new rules for the strength and the motor test have not been tried
-  there yet.
+  can be changed at any time. The console's screen shows the number that counts,
+  and during a game it is felt once. A file with nearly the same name is found as
+  well, and the newest counts.
+- On a console, changing the number during a game, the message on the screen, the
+  motor test and the fading have run. The lower start and the full highs have not
+  been tried there yet.
 
 ## v0.3.0
 

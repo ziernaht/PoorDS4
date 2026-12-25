@@ -53,7 +53,7 @@ transfers. It covers the following behavior.
   must rest for half of the time at 25 and for two thirds at 5, and a hit must be
   at least twice as fast as the road. The number's file changes during a game, is
   half written, empty, gone, in another encoding, or there twice. The motor test
-  with a modeled sensor, a pad that leaves, and a game that ends meanwhile.
+  with a pad that leaves, and a game that ends meanwhile.
   `check_ds4_haptics.py --elf payload/PoorDS4.elf` runs the machine code of a
   built payload instead of a host build of the hook.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.
