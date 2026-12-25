@@ -16,7 +16,10 @@
  * long as this pad is served, they are told that it has them.
  *
  * That file may hold a strength from 0 to 100, for ordinary vibration too. It
- * can be changed at any time, and the console's screen shows what counts. */
+ * can be changed at any time, and the console's screen shows what counts.
+ *
+ * With the word test in it, both motors are run at nine values each while a
+ * game is open, and the log tells how much the pad's own motion sensor shook. */
 #ifndef POORDS4_DS4_RUMBLE_H
 #define POORDS4_DS4_RUMBLE_H
 
@@ -31,7 +34,14 @@
 #define DS4_HAPTICS_FILE_MS 1000u       /* how often the strength is read */
 #define DS4_HAPTICS_USUAL   25          /* the strength without a number in the file */
 #define DS4_HAPTICS_SAMPLE_MS 300u      /* a new strength is felt for so long, */
-#define DS4_HAPTICS_SAMPLE  153u        /* as an effect of 60 % */
+#define DS4_HAPTICS_SAMPLE  255u        /* the most that a strength gives */
+#define DS4_HAPTICS_TEST    (-2)        /* the word test instead of a number */
+#define DS4_MOTORS_READ_MS  3000        /* before each half of the motor test: time to read */
+#define DS4_MOTORS_ON_MS    1200        /* each vibration of it, */
+#define DS4_MOTORS_EARLY_MS 300         /* of which the motor starts for so long */
+#define DS4_MOTORS_REST_MS  800         /* the pause after it, */
+#define DS4_MOTORS_STOP_MS  300         /* of which the motor stops for so long */
+#define DS4_MOTORS_VALUES   9u
 #define DS4_RUMBLE_LOST_MS  1000u       /* after this its link may be another one */
 #define DS4_RUMBLE_PULSE_NS UINT64_C(40000000)      /* a pulse too short to be seen lasts this long */
 #define DS4_RUMBLE_KEEP_NS  UINT64_C(250000000)     /* a value lasts so long when it cannot be read */
@@ -45,6 +55,20 @@ enum { DS4_RUMBLE_REFUSED = -2, DS4_RUMBLE_OTHER, DS4_RUMBLE_UNKNOWN, DS4_RUMBLE
 /* The DualShock 4 connection served by the writer. The writer can only tell
  * the pad's link by its input, so a connection is taken up only while it is
  * the only one. It is kept when another DualShock 4 joins later. */
+/* The motor test: how much the pad shakes in each part of a step. */
+enum { DS4_EARLY, DS4_STEADY, DS4_QUIET, DS4_PARTS };
+
+typedef struct {
+    int wanted, done;           /* asked for, and over until the file says something else */
+    int step;                   /* 1 to 18, 0: not running */
+    uint64_t began;             /* may be still to come */
+    uint64_t sample_at;         /* time of the last sample, and its values */
+    int part;                   /* the part it was in */
+    float last[6];              /* turning and acceleration */
+    double sum[DS4_PARTS][2];   /* squares of what changed from one sample to the next */
+    unsigned samples[DS4_PARTS];
+} Ds4Motors;
+
 typedef struct {
     int on, slot;               /* reader slot, -1: none */
     uint64_t session, epoch;
@@ -84,6 +108,7 @@ typedef struct {
     uint64_t haptics_log;       /* when to log their strength next */
     uint32_t logged_blocks;
     uint8_t recent_plain[2];    /* the game's own values since the last log line */
+    Ds4Motors motors;
 } Ds4Rumble;
 
 static Ds4Rumble g_ds4_rumble = {.slot = -1};
@@ -208,12 +233,20 @@ ds4_rumble_alone(const PoorDS4GameBridgeStatus *status, unsigned slot)
     return slot < POORDS4_MAX_SLOTS && status->slots[slot].active && !others;
 }
 
-/* The first number in the file's text, 100 if it is higher, -1 without one.
- * Some editors write a mark in front, or two bytes for each character. */
+/* The first number in the file's text, 100 if it is higher, -1 without one,
+ * or DS4_HAPTICS_TEST for the word test. Some editors write a mark in front,
+ * or two bytes for each character. */
 static int
 ds4_rumble_number(const char *text, size_t size)
 {
     int value = -1;
+    const char *word = "test";
+    unsigned found = 0;
+    for (size_t i = 0; i < size && found < 4; ++i)
+        if (text[i])
+            found = (text[i] | 32) == word[found] ? found + 1 : (text[i] | 32) == 't';
+    if (found == 4)
+        return DS4_HAPTICS_TEST;
     for (size_t i = 0; i < size; ++i) {
         if (text[i] >= '0' && text[i] <= '9')
             value = (value < 0 ? 0 : value) * 10 + (text[i] - '0');
@@ -367,7 +400,8 @@ ds4_rumble_start(void)
         return;
     }
     r->strength = r->strength_seen < 0 ? DS4_HAPTICS_USUAL : (unsigned)r->strength_seen;
-    ds4_rumble_show(r, r->strength_seen < 0 ? ", no number in the file" : "", name, files);
+    ds4_rumble_show(r, r->strength_seen == DS4_HAPTICS_TEST ? ", motor test follows in a game" :
+                       r->strength_seen < 0 ? ", no number in the file" : "", name, files);
 }
 
 /* Takes over another strength. A file that is being written is empty for a
@@ -387,7 +421,93 @@ ds4_rumble_adjust(Ds4Rumble *r, uint64_t now)
         r->sample_until = now + DS4_HAPTICS_SAMPLE_MS;
         ds4_rumble_show(r, " from now on", name, files);
     }
+    /* The test once, until the file says something else. */
+    if (number >= 0)
+        r->motors.done = 0;
+    else if (number == DS4_HAPTICS_TEST && !r->motors.done)
+        r->motors.wanted = 1;
     r->strength_seen = number;
+}
+
+static const uint8_t ds4_motors_values[DS4_MOTORS_VALUES] = {25, 35, 45, 60, 80, 110, 150, 200, 255};
+
+/* How much it shook in one part, in 1/10000 of the sensor's unit. what: 0
+ * turning, 1 acceleration. */
+static unsigned
+ds4_motors_shook(const Ds4Motors *m, int part, int what)
+{
+    double square = m->samples[part] ? m->sum[part][what] / (2. * m->samples[part]) * 1e8 : 0;
+    return hap_root(square < 4e9 ? (uint32_t)square : UINT32_C(4000000000));
+}
+
+/* A sample of the pad during the test. The hand moves slowly and a motor fast:
+ * only what changes from one sample to the next counts. */
+static void
+ds4_motors_sample(Ds4Motors *m, const ScePadData *pad, uint64_t now)
+{
+    if (!m->step || pad->timestamp == m->sample_at)
+        return;
+    int64_t at = (int64_t)(now - m->began);
+    int part = at < 0 ? -1 : at < DS4_MOTORS_EARLY_MS ? DS4_EARLY : at < DS4_MOTORS_ON_MS ? DS4_STEADY :
+               at < DS4_MOTORS_ON_MS + DS4_MOTORS_STOP_MS ? -1 : DS4_QUIET;
+    const float value[6] = {pad->velocity.x, pad->velocity.y, pad->velocity.z,
+                            pad->acceleration.x, pad->acceleration.y, pad->acceleration.z};
+    double square[2] = {0, 0};
+    for (unsigned i = 0; i < 6; ++i)
+        square[i / 3] += ((double)value[i] - m->last[i]) * ((double)value[i] - m->last[i]);
+    if (part >= 0 && part == m->part && m->sample_at && square[0] < 1e6 && square[1] < 1e6) {  /* no NaN either */
+        m->sum[part][0] += square[0];
+        m->sum[part][1] += square[1];
+        m->samples[part]++;
+    }
+    m->part = part;
+    m->sample_at = pad->timestamp;
+    memcpy(m->last, value, sizeof m->last);
+}
+
+/* The motor test. Returns 1 while it runs, with the motor values to write.
+ * ready: a game is open and the pad is served. now in ms. */
+static int
+ds4_motors_turn(Ds4Motors *m, int ready, uint64_t now, uint8_t value[2])
+{
+    if (!m->step) {
+        if (!m->wanted || !ready)
+            return 0;
+        *m = (Ds4Motors){.done = 1, .step = 1, .part = -1, .began = now + DS4_MOTORS_READ_MS};
+        game_bridge_notify("PoorDS4: motor test 1 of 2, from weak to strong. How many of 9 vibrations do you feel?");
+    } else if (!ready) {
+        poords4_log("[PoorDS4] DS4 MOTORS test ended at step %d: no game, or no pad\n", m->step);
+        game_bridge_notify("PoorDS4: motor test stopped");
+        m->step = 0;
+        return 0;
+    }
+    if ((int64_t)(now - m->began) >= DS4_MOTORS_ON_MS + DS4_MOTORS_REST_MS) {
+        unsigned level = ds4_motors_values[(unsigned)(m->step - 1) % DS4_MOTORS_VALUES];
+        int second = m->step > (int)DS4_MOTORS_VALUES;
+        poords4_log("[PoorDS4] DS4 MOTORS value=%u/%u samples=%u,%u,%u shaking=%u,%u,%u turning=%u,%u,%u\n",
+                    second ? 0 : level, second ? level : 0,
+                    m->samples[DS4_EARLY], m->samples[DS4_STEADY], m->samples[DS4_QUIET],
+                    ds4_motors_shook(m, DS4_EARLY, 1), ds4_motors_shook(m, DS4_STEADY, 1), ds4_motors_shook(m, DS4_QUIET, 1),
+                    ds4_motors_shook(m, DS4_EARLY, 0), ds4_motors_shook(m, DS4_STEADY, 0), ds4_motors_shook(m, DS4_QUIET, 0));
+        memset(m->sum, 0, sizeof m->sum);
+        memset(m->samples, 0, sizeof m->samples);
+        m->began = now;
+        if (++m->step > 2 * (int)DS4_MOTORS_VALUES) {
+            m->step = 0;
+            game_bridge_notify("PoorDS4: motor test over. Please send the log");
+            return 0;
+        }
+        if (m->step == (int)DS4_MOTORS_VALUES + 1) {
+            m->began += DS4_MOTORS_READ_MS;
+            game_bridge_notify("PoorDS4: motor test 2 of 2, the other motor. How many of 9 vibrations do you feel?");
+        }
+    }
+    int second = m->step > (int)DS4_MOTORS_VALUES;
+    value[0] = value[1] = 0;
+    int64_t at = (int64_t)(now - m->began);
+    if (at >= 0 && at < DS4_MOTORS_ON_MS)
+        value[second] = ds4_motors_values[(unsigned)(m->step - 1) % DS4_MOTORS_VALUES];
+    return 1;
 }
 
 /* Tells the game that its pad has haptics, or with route NULL that this is
@@ -421,7 +541,8 @@ ds4_rumble_haptics_log(Ds4Rumble *r, const PoorDS4HapticTap *tap, uint64_t now)
     if (now < r->haptics_log)
         return;
     unsigned recent = 0;
-    uint32_t blocks = 0, levels[HAP_LEVELS] = {0};
+    uint32_t blocks = 0, entries = 0, levels[HAP_LEVELS] = {0};
+    uint64_t band[2] = {0}, value[2] = {0};
     for (unsigned i = 0; i < POORDS4_HAPTIC_PORTS; ++i) {
         blocks += tap->port[i].blocks;
         if (r->port[i].recent > recent)
@@ -429,15 +550,27 @@ ds4_rumble_haptics_log(Ds4Rumble *r, const PoorDS4HapticTap *tap, uint64_t now)
         r->port[i].recent = 0;
         for (unsigned k = 0; k < HAP_LEVELS; ++k)
             levels[k] += r->port[i].levels[k];
+        for (unsigned k = 0; k < 2; ++k) {
+            band[k] += r->port[i].band_sum[k];
+            value[k] += r->port[i].value_sum[k];
+        }
         memset(r->port[i].levels, 0, sizeof r->port[i].levels);
+        memset(r->port[i].band_sum, 0, sizeof r->port[i].band_sum);
+        memset(r->port[i].value_sum, 0, sizeof r->port[i].value_sum);
     }
+    for (unsigned k = 0; k < HAP_LEVELS; ++k)
+        entries += levels[k];
+    if (!entries)
+        entries = 1;
     if (r->haptics_log)
         poords4_log("[PoorDS4] DS4 HAPTICS audio blocks=%u strongest=%u.%u%% levels=%u,%u,%u,%u,%u,%u "
-                    "strength=%u motors=%u/%u vibration=%u/%u "
+                    "bands=%u/%u%% strength=%u motors=%u/%u average=%u/%u vibration=%u/%u "
                     "asked=%u said=0x%x/%u/%d result=0x%x changed=%u\n",
                     blocks - r->logged_blocks, recent * 100u / 32767u, recent * 1000u / 32767u % 10u,
-                    levels[0], levels[1], levels[2], levels[3], levels[4], levels[5], r->strength,
-                    r->recent_haptic[0], r->recent_haptic[1], r->recent_plain[0], r->recent_plain[1], tap->asked, tap->said[0] & 0xFFFFu,
+                    levels[0], levels[1], levels[2], levels[3], levels[4], levels[5],
+                    (unsigned)(band[0] * 100u / entries / 32767u), (unsigned)(band[1] * 100u / entries / 32767u), r->strength,
+                    r->recent_haptic[0], r->recent_haptic[1],
+                    (unsigned)(value[0] / entries), (unsigned)(value[1] / entries), r->recent_plain[0], r->recent_plain[1], tap->asked, tap->said[0] & 0xFFFFu,
                     (tap->said[0] >> 16) & 0xFFu, (int)(int16_t)tap->said[1], (unsigned)tap->said_result, tap->changed);
     r->haptics_log = now + DS4_HAPTICS_LOG_MS;
     r->logged_blocks = blocks;
@@ -508,6 +641,7 @@ ds4_rumble_listen(Ds4Rumble *r, uint64_t now)
     if (r->slot < 0 || wireless_ds4_remote_reader_read_slot(r->reader_pid, r->reader_args,
             (unsigned)r->slot, &pad, sizeof pad, &seq) != 0)
         return;
+    ds4_motors_sample(&r->motors, &pad, now);
     int before = r->silent, other = r->inputs && pad.count != r->count;
     r->count = pad.count;
     /* Another connection: the old link may be gone, not a word to it. */
@@ -653,6 +787,12 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, const PoorDS4GameBridgeSta
     for (unsigned i = 0; i < 2; ++i)
         if (haptic[i] > r->top_haptic[i])
             r->top_haptic[i] = haptic[i];
+    uint8_t test[2];
+    if (ds4_motors_turn(&r->motors, routes && r->pad && r->kind == DS4_RUMBLE_KNOWN && !r->silent && g_btw.serving,
+                        now / UINT64_C(1000000), test)) {
+        large = test[0];
+        small = test[1];
+    }
     ds4_bt_writer_feed(large, small);
     if ((large || small) && !r->moving)
         r->starts++;

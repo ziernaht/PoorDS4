@@ -47,10 +47,13 @@ transfers. It covers the following behavior.
   effect. The question whether the pad has haptics: every answer of the console,
   errors, other ports, and a modeled game that plays silence until the answer is
   yes, as GTA VI does, with a second player, a DualSense in the DS4's place and
-  the end of a session. The strength: effects from 8 to 700 ms, low and high, on
+  the end of a session. The strength: hits from 8 to 150 ms, low and high, on
   one side and on both, are played on 18 modeled motors and must stay in
-  proportion, and no effect is lost at a low setting. Its file changes during a
-  game, is half written, empty, gone, in another encoding, or there twice.
+  proportion. On a drive with the levels of the fourth console test the motors
+  must rest for half of the time at 25 and for two thirds at 5, and a hit must be
+  at least twice as fast as the road. The number's file changes during a game, is
+  half written, empty, gone, in another encoding, or there twice. The motor test
+  with a modeled sensor, a pad that leaves, and a game that ends meanwhile.
   `check_ds4_haptics.py --elf payload/PoorDS4.elf` runs the machine code of a
   built payload instead of a host build of the hook.
 - Incomplete joins, player reassignment, secondary withdrawal and lost writes.

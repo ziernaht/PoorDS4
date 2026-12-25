@@ -36,19 +36,28 @@
   up to full strength, and its effects were felt on the DS4. The log shows how
   strong the audio is while a game runs.
 - Haptics in proportion. In the third console test every strength was too much
-  in GTA VI, loud effects were out of proportion to quiet ones, and `25` was not
-  felt to be weaker than `100`. By a model of the motors, what was twice as loud
-  had become about 16 times as strong. Now the motors' speed follows the root of
-  the level, which makes that about 2 to 3 times, for short and long effects
-  alike.
+  in GTA VI, and `25` was not felt to be weaker than `100`. In the fourth test
+  the settings were certain to have arrived, `0` was silent, but there was still
+  no difference between `25` and `5`, and driving a car was too strong. The log
+  shows why: at the wheel an effect is above the threshold for about 70 % of the
+  time, and the motors' slowest speed already feels strong. Now a lasting effect
+  fades to about a third and a hit does not, what is too weak for the motors is
+  left out, highs count for less, and a motor gets only a small push at its
+  start. In a model of that drive the motors run for 50 % of the time at `25`
+  and 23 % at `5`, instead of 75 %, and at `25` a hit is 2.3 to 6.8 times as
+  fast as the road, instead of 1.5 to 3 times.
+- A motor test: the word `test` in the haptics file plays nine strengths with
+  each motor and logs what the pad's own motion sensor noticed.
 - The number in the haptics file goes from 0 to 100 now, and 25 is used when
-  there is none. Twice the number is about twice as strong. Before, a number
-  below 10 at startup counted as 100. The game's ordinary vibration follows it
-  too; before, it always came at full strength. It can be changed at any time.
+  there is none. Before, a number below 10 at startup counted as 100. The game's
+  ordinary vibration follows it too; before, it always came at full strength. It
+  can be changed at any time.
   The console's screen shows the number that counts, and during a game it is
   felt once. A file with nearly the same name is found as well, and the newest
   counts.
-- None of these changes for haptics has been tested on a console yet.
+- On a console, changing the number during a game and the message on the screen
+  work. The new rules for the strength and the motor test have not been tried
+  there yet.
 
 ## v0.3.0
 

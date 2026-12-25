@@ -180,8 +180,9 @@ Off by default, and only together with `ds4-rumble`. Create a file named
 `ds4-haptics` in `/data/poords4/` and start PoorDS4 again. It may hold a
 strength from `0` to `100`; without a number it is 25.
 
-- Twice the number is about twice as strong. `100` is all that the motors can
-  do and `0` is no vibration. The game's ordinary vibration follows it too.
+- A lower number makes hits weaker, and lasting effects weaker and rarer. `100`
+  is all that the motors can do and `0` is no vibration. The game's ordinary
+  vibration follows it too.
 - To find your own value, change the number while the game runs. After about two
   seconds the console's screen shows `DS4 rumble strength N of 100 from now on`,
   and the DS4 vibrates once with that strength. If neither comes, the file was
@@ -200,10 +201,29 @@ motor speeds: lows to the large motor, highs to the small one, and an effect on
 one side to the motor of that side. When a game also sends ordinary vibration,
 the stronger value of each motor is used.
 
-The force of such a motor grows with the square of its speed, so the speed
-follows the root of the audio's level. That an effect twice as loud is then
-about twice as strong comes from a model of the motors, tried with 18 different
-ones in `check_ds4_haptics.py`. No measurement of a DS4's motors was found.
+A DualSense plays the road or the engine of a car softly in the background all
+the time. A motor cannot do that: the slowest that it can turn is already
+strong. So on a DS4:
+
+- What lasts fades to about a third within half a second. A hit does not, and
+  stands out.
+- What would need less than the slowest speed is left out. No setting makes a
+  motor turn more softly than that. A low number therefore mostly means that
+  the motors run for less of the time.
+- Highs count for less than lows, because a fine buzz becomes a rattle.
+
+These rules were tried on 18 modeled motors in `check_ds4_haptics.py`. No
+measurement of a DS4's motors was found. You can make one:
+
+1. Write the word `test` instead of a number into the file while a game is open
+   and PoorDS4 has said that rumble is ready. Open the game's pause menu and
+   hold the pad as usual.
+2. The screen announces nine vibrations from weak to strong with the large
+   motor, and then nine with the small one. Count how many you feel each time.
+   It takes about 45 seconds, and the game's own effects are not felt meanwhile.
+3. The log then has 18 lines `DS4 MOTORS` with what the pad's own motion sensor
+   noticed. Write a number into the file again to go on. The strength does not
+   change during the test.
 
 What to expect:
 
@@ -223,8 +243,8 @@ What to expect:
   to what a DualSense would give. A DualSense gets the console's own answer.
 - On a console, both hooks have run in GTA VI on 13.60, and its effects were
   felt. Without the changed answer the game played silence. No other game has
-  been tested with this version. How strong the effects are now has not been
-  tested on a console yet. The split between the motors, the least level and the
+  been tested with this version. How strong the effects are now, and the motor
+  test, have not been tried on a console yet. The split between the motors, the least level and the
   rule for one side come from Raid-evel, who tried them on 13.42.
 
 | Line | Meaning |
@@ -237,7 +257,8 @@ What to expect:
 | `not available in this game` | The game does not import that function, or it could not be hooked. `haptic_import`, `haptic_hooks` and `state_hooks` in `game-pad-bridge-last.txt` tell which. |
 | `off: not the game's only pad` | Another controller is active in the game. |
 | `port=0x6000N frames=N blocks=N` | The game plays haptic audio in blocks of that length. |
-| `audio blocks=N strongest=N% levels=N,N,N,N,N,N strength=N motors=L/S vibration=L/S asked=N said=0x../N/N result=0x0 changed=N` | Every 10 seconds, about the time since the last line: blocks played, the strongest audio, how many pieces of 5.33 ms were in each class (below 3 %, up to 9, 20, 40, 70 and 100 %), the strength setting, the strongest motor values made of it, and the strongest ordinary vibration as the game wants it. `strongest=0.0%` means that the game played silence. Then, since the game began: how often it asked about the pad, the console's own last answer (output, channels, volume; output `0x4` is a controller), and how many answers were changed. |
+| `audio blocks=N strongest=N% levels=N,N,N,N,N,N bands=L/H% strength=N motors=L/S average=L/S vibration=L/S asked=N said=0x../N/N result=0x0 changed=N` | Every 10 seconds, about the time since the last line: blocks played, the strongest audio, how many pieces of 5.33 ms were in each class (below 3 %, up to 9, 20, 40, 70 and 100 %), the average of lows and highs, the strength setting, the strongest and the average motor values made of it, and the strongest ordinary vibration as the game wants it. `strongest=0.0%` means that the game played silence. Then, since the game began: how often it asked about the pad, the console's own last answer (output, channels, volume; output `0x4` is a controller), and how many answers were changed. |
+| `DS4 MOTORS value=L/S samples=N,N,N shaking=N,N,N turning=N,N,N` | The motor test: the motor values, and how much acceleration and turning changed from one sample to the next, in 1/10000 of the sensor's unit. The three numbers are for the first 0.3 s, the rest of the vibration, and the pause after it. |
 | `given up: odd=N unreadable=N` | The audio was not in the known format, so it is no longer read. |
 | `session port=... strongest=N% motors=L/S` | At the end of a game: the strongest audio, and the strongest motor values made of it. |
 

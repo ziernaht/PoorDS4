@@ -517,6 +517,7 @@ static struct {
     _Atomic int quit;
     /* writer -> main thread */
     _Atomic int done;
+    _Atomic int serving;                /* what the main thread wants is written */
     _Atomic unsigned line_in, line_out;
     struct { char log[240], screen[80]; } line[BTW_LINES];
     /* main thread only */
@@ -1143,6 +1144,7 @@ btw_thread(void *unused)
                 continue;
             }
         }
+        g_btw.serving = handle >= 0 && stage == SERVING;
         if (handle < 0)
             continue;
         if (g_btw.silent) {

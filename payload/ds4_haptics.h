@@ -7,20 +7,25 @@
  * neither the texture nor the pitch of a haptic effect can be played. What
  * can be kept is when something happens, how strong it is and on which side.
  *
- * How strong. The force of such a motor grows with the square of its speed, so
- * the speed follows the root of the audio's level: an effect twice as loud is
- * about twice as strong. A motor also takes a while to get to its speed, about
- * 70 ms are assumed here. As long as it is behind it gets more, in the same
- * proportion for every effect, so short hits do not come out weaker than long
- * ones, and it gets less while it is ahead. That is a model and not a
- * measurement of a DualShock 4.
+ * A DualSense plays fine textures, such as the road in a car, softly in the
+ * background, and that all the time. A motor cannot: the slowest it can turn
+ * is already strong. In GTA VI at the wheel that made a steady rumble in which
+ * hits were lost, at every strength. So:
+ *  - What lasts fades to a part of its level within about half a second. A hit
+ *    does not, and stands out.
+ *  - What would need less than the slowest speed is left out. So a lower
+ *    strength also means that the motors run for less of the time.
+ *  - Highs count less: the fine buzz they are becomes a rattle.
+ *  - A motor takes a while to get to its speed, about 70 ms are assumed here.
+ *    While it is behind it gets a little more, and less while it is ahead.
+ * The speed is in proportion to the level. How strong a speed feels is not
+ * known. The motor test of ds4_rumble.h measures it with the pad's own sensor.
  *
  * CREDIT. From Raid-evel, who tried them at a console (branch
  * ds4-rumble-0.3.0): lows to the large motor and highs to the small one, the
  * gate, the least value that turns a motor, and one-sided effects on that
  * side's motor. Their curve, held hits and starting push are not used any
- * more. In GTA VI loud effects were too strong with them, and the model gives
- * the reason: what was twice as loud became about 16 times as strong.
+ * more.
  *
  * Different here too: the stronger side counts, not the mean of both, in which
  * opposite phases cancel. And the length of a block is not only measured but
@@ -38,6 +43,13 @@
 #define HAP_START       45      /* the least value at which a motor turns */
 #define HAP_LAG         19      /* of 256, each entry of 5.33 ms: how a motor follows */
 #define HAP_HOLD        9       /* entries: a peak counts for 48 ms, also half a slow wave */
+#define HAP_FADE        874     /* of 65536, each entry: 400 ms until a level counts as lasting */
+#define HAP_KEPT        30      /* percent of a lasting level that stay */
+#define HAP_HIGHS       70      /* percent of the highs that count */
+#define HAP_PUSH        7864    /* of 65535, 12 %: the most that a motor gets on top */
+#define HAP_LEAST       655     /* 1 %: from here on a motor turns, */
+#define HAP_LEAST_ON    459     /* and until here it goes on */
+#define HAP_PLAIN       2u      /* ordinary vibration: GTA VI seldom asks for more than a quarter */
 #define HAP_OTHER_SIDE  1638    /* 5 % */
 #define HAP_SILENT_MS   60u     /* and the length of a block: the game stopped */
 #define HAP_WINDOW_MS   1000u   /* counts blocks for so long */
@@ -50,6 +62,12 @@
 enum { HAP_LOW, HAP_HIGH, HAP_LEFT, HAP_RIGHT, HAP_PEAKS };
 
 typedef struct {
+    int32_t speed;              /* about how fast it turns, 65535 = most */
+    int32_t lasting;            /* the level that it has got used to */
+    int on;
+} HapMotor;
+
+typedef struct {
     uint32_t handle;            /* the game's port, 0: none yet */
     uint32_t blocks, head;      /* the last ones seen */
     uint64_t block_at;
@@ -60,12 +78,13 @@ typedef struct {
     unsigned proofs, bad;
     int given_up;
     /* the motors */
-    int32_t speed[2];           /* large, small: about how fast they turn, 65535 = most */
+    HapMotor motor[2];          /* large, small */
     uint16_t peak[HAP_HOLD][HAP_PEAKS];
     unsigned peak_at;
     int both, values[2];
     uint32_t strongest, recent; /* sample, since the session began and since the last log line */
     uint32_t levels[HAP_LEVELS];        /* entries of each class since then */
+    uint64_t band_sum[2], value_sum[2]; /* lows and highs, and the motor values, of all these entries */
 } HapPort;
 
 static uint32_t
@@ -83,15 +102,11 @@ hap_root(uint32_t value)
     return result;
 }
 
-/* The speed for a sample, 0 to 65535. percent: the strength setting. The force
- * is in proportion to it, too. */
+/* The level of a sample, 0 to 65535: how much of it is above the gate. */
 static uint32_t
-hap_speed(uint32_t sample, uint32_t gate, unsigned percent)
+hap_level(uint32_t sample)
 {
-    if (sample <= gate || !percent)
-        return 0;
-    uint32_t speed = hap_root((sample - gate) * 65535u / (32767u - gate) * percent / 100u * 65535u);
-    return speed ? speed : 1u;
+    return sample <= HAP_GATE ? 0 : (sample - HAP_GATE) * 65535u / (32767u - HAP_GATE);
 }
 
 /* A speed as a motor value. */
@@ -101,22 +116,33 @@ hap_value(uint32_t speed)
     return speed ? HAP_START + (int)(speed * (255u - HAP_START) / 65535u) : 0;
 }
 
-/* One entry for one motor: what to write so that it soon has that speed. */
+/* One entry for one motor: what to write. percent: the strength setting. */
 static int
-hap_motor(int32_t *speed, uint32_t target)
+hap_motor(HapMotor *m, uint32_t level, unsigned percent)
 {
-    int32_t drive = target ? 2 * (int32_t)target - *speed : 0;
-    drive = drive < 0 ? 0 : drive > 65535 ? 65535 : drive;
-    *speed += (drive - *speed) * HAP_LAG / 256;
-    return target ? hap_value(drive ? (uint32_t)drive : 1u) : 0;
+    int32_t now = (int32_t)level;
+    m->lasting += (int32_t)((int64_t)(now - m->lasting) * HAP_FADE / 65536);
+    int32_t kept = now * HAP_KEPT / 100, fresh = now - m->lasting * (100 - HAP_KEPT) / 100;
+    int32_t target = (fresh > kept ? fresh : kept) * (int32_t)percent / 100;
+    m->on = target >= (m->on ? HAP_LEAST_ON : HAP_LEAST);
+    int32_t drive = 0;
+    if (m->on) {
+        int32_t behind = target - m->speed;
+        drive = target + (behind > HAP_PUSH ? HAP_PUSH : behind);
+        drive = drive < 1 ? 1 : drive > 65535 ? 65535 : drive;
+    }
+    m->speed += (drive - m->speed) * HAP_LAG / 256;
+    return hap_value((uint32_t)drive);
 }
 
-/* A game's ordinary vibration at the same strength setting, by the same
- * curve. There is no gate and no push: a game holds it as long as it wants. */
+/* A game's ordinary vibration at the same strength setting. Nothing is left
+ * out: a game asks for it on purpose and for a short time. */
 static uint8_t
 hap_plain(uint8_t value, unsigned percent)
 {
-    return (uint8_t)hap_value(hap_speed(value * 32767u / 255u, 0, percent));
+    uint32_t speed = value * 257u * HAP_PLAIN;
+    speed = (speed > 65535u ? 65535u : speed) * percent / 100u;
+    return (uint8_t)hap_value(speed);
 }
 
 /* The class of a sample for the log: up to 3, 9, 20, 40, 70 and 100 %. */
@@ -130,7 +156,7 @@ hap_class(uint32_t sample)
 static void
 hap_rest(HapPort *p)
 {
-    memset(p->speed, 0, sizeof p->speed);
+    memset(p->motor, 0, sizeof p->motor);
     memset(p->peak, 0, sizeof p->peak);
     p->both = 0;
     p->values[0] = p->values[1] = 0;
@@ -156,19 +182,25 @@ hap_convert(HapPort *p, const PoorDS4HapticPort *port, uint64_t now, unsigned pe
         uint32_t low[2] = {entry->low[0], entry->low[1]}, high[2] = {entry->high[0], entry->high[1]};
         uint32_t peak[HAP_PEAKS] = {0};
         uint16_t *now_peak = p->peak[p->peak_at];
+        uint32_t most = 0;
         for (unsigned i = 0; i < 2; ++i) {
             /* The two bands of one tone are a quarter turn apart. */
             uint32_t all = hap_root(low[i] * low[i] + high[i] * high[i]);
+            all = all > 32767u ? 32767u : all;
+            most = all > most ? all : most;
+            high[i] = high[i] * HAP_HIGHS / 100u;
+            all = hap_root(low[i] * low[i] + high[i] * high[i]);
             now_peak[HAP_LEFT + i] = (uint16_t)(all > 32767u ? 32767u : all);
         }
         now_peak[HAP_LOW] = (uint16_t)(low[0] > low[1] ? low[0] : low[1]);
         now_peak[HAP_HIGH] = (uint16_t)(high[0] > high[1] ? high[0] : high[1]);
-        uint32_t most = now_peak[HAP_LEFT] > now_peak[HAP_RIGHT] ? now_peak[HAP_LEFT] : now_peak[HAP_RIGHT];
         if (most > p->strongest)
             p->strongest = most;
         if (most > p->recent)
             p->recent = most;
         p->levels[hap_class(most)]++;
+        p->band_sum[0] += now_peak[HAP_LOW];
+        p->band_sum[1] += now_peak[HAP_HIGH];
         p->peak_at = (p->peak_at + 1u) % HAP_HOLD;
         for (unsigned i = 0; i < HAP_HOLD; ++i)
             for (unsigned k = 0; k < HAP_PEAKS; ++k)
@@ -188,8 +220,10 @@ hap_convert(HapPort *p, const PoorDS4HapticPort *port, uint64_t now, unsigned pe
             large = only == 1 ? left : 0;
             small = only == 2 ? right : 0;
         }
-        int l = hap_motor(&p->speed[0], hap_speed(large, HAP_GATE, percent));
-        int s = hap_motor(&p->speed[1], hap_speed(small, HAP_GATE, percent));
+        int l = hap_motor(&p->motor[0], hap_level(large), percent);
+        int s = hap_motor(&p->motor[1], hap_level(small), percent);
+        p->value_sum[0] += (unsigned)l;
+        p->value_sum[1] += (unsigned)s;
         if (l > value[0])
             value[0] = l;
         if (s > value[1])
