@@ -35,10 +35,20 @@
   test the console's own answer was indeed "no controller", GTA VI played audio
   up to full strength, and its effects were felt on the DS4. The log shows how
   strong the audio is while a game runs.
-- The haptics file takes a strength from 10 to 400 percent, also while a game
-  runs. Above 100 it lifts quiet effects above the least that moves a motor.
-  Below, all effects stay and become softer. Before, a low strength took the
-  quiet ones away. The two changes in this point are not tested on a console yet.
+- Haptics in proportion. In the third console test every strength was too much
+  in GTA VI, loud effects were out of proportion to quiet ones, and `25` was not
+  felt to be weaker than `100`. By a model of the motors, what was twice as loud
+  had become about 16 times as strong. Now the motors' speed follows the root of
+  the level, which makes that about 2 to 3 times, for short and long effects
+  alike.
+- The number in the haptics file goes from 0 to 100 now, and 25 is used when
+  there is none. Twice the number is about twice as strong. Before, a number
+  below 10 at startup counted as 100. The game's ordinary vibration follows it
+  too; before, it always came at full strength. It can be changed at any time.
+  The console's screen shows the number that counts, and during a game it is
+  felt once. A file with nearly the same name is found as well, and the newest
+  counts.
+- None of these changes for haptics has been tested on a console yet.
 
 ## v0.3.0
 

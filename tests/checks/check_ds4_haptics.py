@@ -411,41 +411,64 @@ static int feel(void){
     int before=0;
     for(int i=2;i<=10;i++){level=i/10.;world(256,tone);run_ms(1000);run_ms(500);CHECK(least[0]>before);before=least[0];}
     CHECK(before>=235);         /* the low band keeps 95 % of 50 Hz */
-    /* A quiet game: at a higher setting its effects pass the gate, on one side too. */
-    level=.05;world(256,tone);w.percent=100;run_ms(1500);CHECK(!peak[0] && !peak[1]);
+    level=.05;world(256,tone);run_ms(1500);CHECK(!peak[0] && !peak[1]);
     CHECK(w.port.strongest>1500 && w.port.strongest<1700 && w.port.recent==w.port.strongest);
-    world(256,tone);w.percent=400;run_ms(1000);run_ms(500);CHECK(least[0]>HAP_START && w.port.strongest<1700);
-    hz=160;sides=1;world(256,tone);w.percent=400;run_ms(500);run_ms(500);CHECK(least[0]>=HAP_SIDE_LARGE && !peak[1]);sides=3;
-    hz=600;world(256,tone);w.percent=400;run_ms(1000);run_ms(500);CHECK(least[1]>HAP_START && peak[0]<least[1]);hz=50;
     /* However loud it is, a motor value is never more than 255. */
     for(int i=5;i<=20;i++){
-        level=i/20.;hz=i&1?50:600;world(256,tone);w.percent=400;run_ms(1000);run_ms(500);
+        level=i/20.;hz=i&1?50:600;world(256,tone);run_ms(1000);run_ms(500);
         CHECK(least[0]>=0 && peak[0]<=255 && least[1]>=0 && peak[1]<=255);
-        if(i>=8)CHECK(least[i&1?0:1]>=250);     /* full strength from about 30 % on */
     }
     hz=50;
     /* A slow wave is one effect, not a new value every few ms. */
     level=.6;
     for(hz=35;hz<300;hz*=1.4){world(256,tone);run_ms(1000);run_ms(1000);CHECK(peak[0]-least[0]<12 && peak[1]-least[1]<12);}
     hz=50;
-    before=0;level=.6;
-    for(unsigned p=25;p<=200;p*=2){world(256,tone);w.percent=p;run_ms(1000);run_ms(500);CHECK(least[0]>before && least[0]>=HAP_START);before=least[0];}
-    /* A lower setting takes no effect away, however quiet it is, and makes a loud one much weaker. */
-    for(int i=2;i<=20;i++){
-        int full[2];level=i/20.;
-        for(int s=1;s<=3;s++){
-            sides=(unsigned)s;hz=i&1?50:160;
-            world(256,tone);run_ms(1000);run_ms(500);full[0]=least[0];full[1]=least[1];
-            for(unsigned p=10;p<100;p+=15){
-                world(256,tone);w.percent=p;run_ms(1000);run_ms(500);
-                for(int m=0;m<2;m++){
-                    int want=full[m]<=HAP_START?full[m]:HAP_START+(full[m]-HAP_START)*(int)p/100;
-                    CHECK(abs(least[m]-want)<=1 && (least[m]>0)==(full[m]>0));
-                }
+    /* The setting: each number is weaker than the next, no effect is lost at a
+     * low one however quiet it is, and the speed goes with the root of it. */
+    static const unsigned setting[]={100,75,50,35,25,15,10,5,2,1,0};
+    for(int i=2;i<=20;i++)for(int s=1;s<=3;s++){
+        int full[2]={0,0},last[2]={256,256};level=i/20.;sides=(unsigned)s;hz=i&1?50:160;
+        for(unsigned k=0;k<11;k++){
+            world(256,tone);w.percent=setting[k];run_ms(1000);run_ms(500);
+            for(int m=0;m<2;m++){
+                if(!k)full[m]=least[m];
+                int want=!full[m] || !setting[k]?0:HAP_START+(int)((full[m]-HAP_START)*sqrt(setting[k]/100.)+.5);
+                CHECK(abs(least[m]-want)<=2 && (least[m]>0)==(want>0) && (least[m]<last[m] || !full[m] || (full[m]<HAP_START+30 && least[m]==last[m])));
+                last[m]=least[m];
             }
         }
     }
     sides=3;hz=50;
+    for(unsigned p=1;p<=100;p++)CHECK(hap_speed(HAP_GATE+1,HAP_GATE,p) && !hap_speed(HAP_GATE,HAP_GATE,p));
+    /* From rest a motor gets twice its speed at first, but never more than all.
+     * It is nearly there after 70 ms, does not go past it, and gets less while
+     * it is too fast. */
+    for(int32_t want=1000;want<=65000;want+=1000){
+        int32_t speed=0;int first=hap_motor(&speed,(uint32_t)want);
+        CHECK(first==hap_value(want>32767?65535u:2u*(uint32_t)want) && first<=255);
+        for(int i=1;i<13;i++)CHECK(hap_motor(&speed,(uint32_t)want)<=first);
+        CHECK(speed>want*(want>32767?62:85)/100-20 && speed<=want);      /* there is no more than all */
+        for(int i=0;i<100;i++)hap_motor(&speed,(uint32_t)want);
+        CHECK(speed>want-want/50-20 && speed<=want);
+        CHECK(hap_motor(&speed,(uint32_t)want/2)<=hap_value((uint32_t)want/20+20) && !hap_motor(&speed,0));
+    }
+    /* A high tone on both sides, of which the left one lasts longer: it does
+     * not jump to the large motor. After a rest the left one alone does. */
+    hz=600;level=.6;sides=3;world(256,tone);run_ms(1000);run_ms(100);
+    int deep=peak[0],before_small=least[1];CHECK(before_small>deep+40);
+    sides=1;run_ms(300);CHECK(peak[0]<=deep+12 && least[1]>deep+40);
+    level=0;run_ms(300);CHECK(!w.port.values[0] && !w.port.values[1] && !w.port.both);
+    level=.6;run_ms(100);CHECK(w.port.values[0]>before_small-12 && !peak[1]);sides=3;hz=50;
+    /* The game's ordinary vibration, by the same curve: 57 was felt as very
+     * weak in GTA VI, 203 as strong. */
+    CHECK(!hap_plain(0,100) && !hap_plain(255,0) && hap_plain(255,100)==255 && hap_plain(1,1)>=HAP_START);
+    for(int v=2;v<=255;v++)CHECK(hap_plain((uint8_t)v,100)>=hap_plain((uint8_t)(v-1),100) && hap_plain((uint8_t)v,25)<=150);
+    CHECK(hap_plain(57,25)>85 && hap_plain(57,25)<100 && hap_plain(203,25)>130 && hap_plain(203,25)<145);
+    /* The classes of the log. */
+    CHECK(hap_class(HAP_GATE)==1 && hap_class(HAP_GATE+1)==2);
+    static const unsigned border[]={0,2,4,8,10,19,21,39,41,69,71,100};
+    for(unsigned i=0;i<12;i++)CHECK(hap_class(border[i]*32767u/100u+(i&1?0:1))==i/2);
+    level=.3;world(256,tone);run_ms(1000);CHECK(w.port.levels[3]>150 && !w.port.levels[4] && !w.port.levels[5]);
     /* The two sides in opposite phase are as strong as in the same. */
     level=.8;phase=M_PI;world(256,tone);run_ms(1000);run_ms(1000);CHECK(abs(least[0]-low_large)<=2);phase=0;
     /* One side alone: that side's motor alone. */
@@ -464,7 +487,7 @@ static int hits(void){
         while(w.now_ms<t+700){run_ms(4);if(w.port.values[0] || w.port.values[1]){if(!first)first=w.now_ms;last=w.now_ms;}}
         /* Before it is over in the audio, or one look later; it can be felt; and it ends. */
         double heard=5000+from*1000;
-        CHECK(first && first<heard+30 && last-first>=50 && last<heard+260);
+        CHECK(first && first<heard+30 && last-first>=40 && last<heard+120);
     }
     from=0;until=1e9;return 0;
 }
@@ -476,7 +499,8 @@ static int stops(void){
     for(unsigned l=0;l<4;l++){
         world(length[l],tone);w.sends=stops_at;limit=(int)(4000*48/length[l]);
         run_ms(4000);CHECK(w.port.values[0]>200);
-        run_ms(140);CHECK(!w.port.values[0] && !w.port.values[1]);
+        run_ms(140);CHECK(!w.port.values[0] && !w.port.values[1] && !w.port.speed[0] && !w.port.speed[1]);
+        for(int i=0;i<HAP_HOLD*HAP_PEAKS;i++)CHECK(!w.port.peak[i/HAP_PEAKS][i%HAP_PEAKS]);
         run_ms(1000);CHECK(!peak[0] && !peak[1]);
         limit=1<<30;run_ms(150);CHECK(w.port.values[0]>200);     /* and goes on */
     }
@@ -488,9 +512,65 @@ static int stops(void){
     w.port=(HapPort){0};run_ms(200);CHECK(w.port.frames==256 && w.port.values[0]>200);
     return 0;
 }
+/* An effect as a motor would play it: values are written 16 ms apart at least,
+ * the speed follows with that lag, and the force is the square of the speed.
+ * Nobody has measured a DualShock 4's motors, so other ones are tried too:
+ * they turn from 20, 32 or 45 on, need 40 to 110 ms, and in one half of them
+ * the speed grows less at the top. */
+#define MOTORS 18
+static void play_on_motors(double ms,double felt[MOTORS]){
+    static const double from_value[]={20,32,45},lag[]={40,70,110};
+    double speed[MOTORS][2]={{0}};int wrote=-99,now_at[2]={0,0};
+    for(int k=0;k<MOTORS;k++)felt[k]=0;
+    run_ms(400);from=(w.block*w.frames)/48000.+.01;until=from+ms/1000;
+    double start=w.now_ms;
+    for(int t=0;t<ms+400;t++){
+        if(w.now_ms<start+t)run_ms(start+t-w.now_ms);       /* it goes on by whole events */
+        int step=0,*v=w.port.values;
+        for(int m=0;m<2;m++)step|=!v[m]!=!now_at[m] || abs(v[m]-now_at[m])>=12;
+        if((step && t-wrote>=16) || t-wrote>=200){wrote=t;now_at[0]=v[0];now_at[1]=v[1];}
+        for(int k=0;k<MOTORS;k++){
+            double force=0;
+            for(int m=0;m<2;m++){
+                double u=(now_at[m]-from_value[k%3])/(255-from_value[k%3]);if(u<0)u=0;
+                if(k>=9)u=1.35*u/(1+.35*u);
+                speed[k][m]+=(u-speed[k][m])/lag[k/3%3];
+                force+=pow((m?.7:1)*speed[k][m]*speed[k][m],2);
+            }
+            if(sqrt(force)>felt[k])felt[k]=sqrt(force);
+        }
+    }
+    from=0;until=1e9;
+}
+/* What is twice as strong in the audio is about twice as strong on the pad,
+ * for short and long, low and high effects on one side and on both. With the
+ * curve used before it was about 16 times, and the kinds were 11 dB apart. */
+static int proportion(void){
+    static const double tones[]={50,160,400},length[]={8,40,150,700},loud[]={.12,.2,.3,.45,.65,1};
+    double x[216],y[MOTORS][216],felt[MOTORS];int n=0;
+    for(int h=0;h<3;h++)for(int l=0;l<4;l++)for(int s=1;s<=3;s++)for(int a=0;a<6;a++){
+        hz=tones[h];sides=(unsigned)s;level=loud[a];world(256,tone);w.percent=25;play_on_motors(length[l],felt);
+        x[n]=log10(level);for(int k=0;k<MOTORS;k++)y[k][n]=log10(felt[k]>1e-5?felt[k]:1e-5);
+        n++;
+    }
+    for(int k=0;k<MOTORS;k++){
+        double mx=0,my=0,xy=0,xx=0,off=0;
+        for(int i=0;i<n;i++){mx+=x[i]/n;my+=y[k][i]/n;}
+        for(int i=0;i<n;i++){xy+=(x[i]-mx)*(y[k][i]-my);xx+=(x[i]-mx)*(x[i]-mx);off+=pow(y[k][i]-my-(x[i]-mx),2);}
+        off=10*sqrt(off/n);
+        if(!(xy/xx>.9 && xy/xx<1.75 && off<4.)){fprintf(stderr,"motor %d: power %.2f, %.1f dB apart\n",k,xy/xx,off);return 1;}
+    }
+    /* And twice the number in the file is about twice as strong. */
+    double before[MOTORS];hz=50;sides=3;level=.8;
+    for(unsigned p=10;p<=80;p*=2){
+        world(256,tone);w.percent=p;play_on_motors(700,felt);
+        for(int k=0;k<MOTORS;k++){if(p>10 && !(felt[k]>1.45*before[k] && felt[k]<2.9*before[k])){fprintf(stderr,"motor %d at %u: %.3f after %.3f\n",k,p,felt[k],before[k]);return 1;}before[k]=felt[k];}
+    }
+    return 0;
+}
 static const struct {const char *name;int (*run)(void);} all[]={{"passes_on",passes_on},{"answers",answers},{"reads_only_that",reads_only_that},
     {"measures",measures},{"threads",threads},{"lengths",lengths},{"gaps",gaps},{"taken_back",taken_back},{"not_audio",not_audio},
-    {"feel",feel},{"hits",hits},{"stops",stops}};
+    {"feel",feel},{"proportion",proportion},{"hits",hits},{"stops",stops}};
 int main(int argc,char **argv){
     alarm(40);
     for(unsigned i=0;argc>1 && i<sizeof all/sizeof all[0];i++)

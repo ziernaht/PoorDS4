@@ -43,10 +43,12 @@ enum {USB_FS_START=1000,USB_FS_STOP,USB_FS_COMPLETE,USB_FS_INIT,USB_FS_UNINIT,US
 PROGRAM = r'''
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -438,17 +440,18 @@ static void set_input(unsigned link,uint8_t id,unsigned every){set_link(link,id,
 static void until_over(void){for(int i=0;i<1000 && !over();i++)run_for(20);}
 /* The second switch: haptic audio moves the motors, by the same rules. */
 static int haptics(void){
-    CHECK(!ready(0x045));CHECK(haptic_on && logged("DS4 HAPTICS strength=80%"));
+    CHECK(!ready(0x045));CHECK(haptic_on && logged("DS4 HAPTICS strength=80 file=ds4-haptics files=1") && shown("DS4 rumble strength 80 of 100")==1);
     playing=1;run_for(200);CHECK(!last().large && !tap.port[0].frames);     /* no session yet */
     game_begins(1);run_for(300);
     CHECK(tap.port[0].frames==256 && last().large>120 && logged("HAPTICS ready"));
-    int strong=last().large;
     /* A steady effect is written as seldom as a steady vibration. */
     int steady=count();run_for(1000);CHECK(count()-steady<=23);
     /* The stronger of both, each motor for itself. */
-    vibrate(0,255,0);run_for(100);CHECK(last().large==255);
-    vibrate(0,1,250);run_for(150);CHECK(last().small==250 && last().large>120 && last().large<=strong+40);
-    vibrate(0,0,0);run_for(150);CHECK(last().large>120 && last().small<250);
+    loudness=.2f;run_for(300);int quiet=last().large,quiet_small=last().small;CHECK(quiet>80 && quiet<140 && quiet_small<200);
+    vibrate(0,255,0);run_for(100);CHECK(last().large==hap_plain(255,80) && last().small<200);
+    vibrate(0,1,250);run_for(150);CHECK(last().small==hap_plain(250,80) && abs(last().large-quiet)<12);
+    vibrate(0,0,0);run_for(150);CHECK(abs(last().large-quiet)<12 && abs(last().small-quiet_small)<12);
+    loudness=.9f;run_for(200);
     /* The menu in front, while the game's audio goes on behind it. */
     for(int i=0;i<4;i++)routes[i].muted=1;
     run_for(120);CHECK(!last().large && !last().small);run_for(500);int before=count();run_for(300);CHECK(count()==before);
@@ -509,47 +512,85 @@ static int asks(void){
 /* How strong the audio is stands in the log while the game runs, not only at its end. */
 static int haptics_logged(void){
     CHECK(!ready(0x045));tap.state_hooks=1;asks_first=1;loudness=.25f;playing=1;game_begins(1);
-    run_for(9000);CHECK(!logged("HAPTICS audio"));
+    run_for(500);vibrate(0,100,57);run_for(100);vibrate(0,0,0);run_for(8400);CHECK(!logged("HAPTICS audio"));
     run_for(2000);CHECK(times("HAPTICS audio")==1);
-    unsigned blocks=0,large=0,asked=0,changed=0;float strongest=0;
+    unsigned blocks=0,large=0,asked=0,changed=0,at[6]={0};float strongest=0;
     for(int i=0;i<n_logs;i++){const char *l=strstr(logs[i],"HAPTICS audio");
-        if(l)CHECK(sscanf(l,"HAPTICS audio blocks=%u strongest=%f%% motors=%u/%*u asked=%u said=0x0/2/-1 result=0x0 changed=%u",&blocks,&strongest,&large,&asked,&changed)==5);}
+        if(l)CHECK(sscanf(l,"HAPTICS audio blocks=%u strongest=%f%% levels=%u,%u,%u,%u,%u,%u strength=80 motors=%u/%*u vibration=100/57 asked=%u said=0x0/2/-1 result=0x0 changed=%u",&blocks,&strongest,&at[0],&at[1],&at[2],&at[3],&at[4],&at[5],&large,&asked,&changed)==11);}
     /* At an edge of a square wave the lows are still at 25 % and the highs jump to twice that: 56 % together. */
-    CHECK(blocks>=1800 && blocks<=2150 && strongest>=25 && strongest<=56 && large && large<200 && asked>=1800 && changed>=1700 && changed<=asked);
+    CHECK(blocks>=1800 && blocks<=2150 && strongest>=25 && strongest<=56 && large>100 && large<=203 && asked>=1800 && changed>=1700 && changed<=asked);
+    /* Every entry is in one class: 20 to 70 %, depending on where in the wave
+     * it falls, or silent in the beginning. */
+    CHECK(at[3]>500 && at[4]>500 && !at[5] && at[0]+at[1]+at[2]<100 && at[3]+at[4]+at[0]<=blocks && at[3]+at[4]+100>=blocks);
     /* Each line is about the time since the last one. */
     playing=0;run_for(200);g_ds4_rumble.haptics_log=1;run_for(100);CHECK(times("HAPTICS audio")==2 && !logged("strongest=0.0%"));
-    g_ds4_rumble.haptics_log=1;run_for(100);CHECK(times("HAPTICS audio")==3 && logged("blocks=0 strongest=0.0% motors=0/0"));
+    g_ds4_rumble.haptics_log=1;run_for(100);CHECK(times("HAPTICS audio")==3 && logged("blocks=0 strongest=0.0% levels=0,0,0,0,0,0 strength=80 motors=0/0 vibration=0/0"));
     /* A new session starts its own time. */
     g_ds4_rumble.haptics_log=(uint64_t)now_ms()+200;in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());
     game_begins(1);run_for(500);CHECK(times("HAPTICS audio")==3);
     ds4_rumble_stop();return 0;
 }
-static void write_strength(const char *text){FILE *f=fopen(DS4_HAPTICS_FILE,"w");fputs(text,f);fclose(f);}
-/* The strength is changed while the game runs. */
+static void write_strength(const char *name,const char *text,size_t size){
+    char path[300];snprintf(path,sizeof path,"%s/%s",POORDS4_DATA_DIR,name);FILE *f=fopen(path,"w");fwrite(text,1,size,f);fclose(f);
+}
+#define FILE_SAYS(name,text) write_strength(name,text,sizeof text-1)
+/* What a steady tone of that loudness makes of the large motor. */
+static int about(int value,unsigned percent){return abs(value-(int)(45+210*sqrt((.9-.09)/.91*percent/100)))<14;}
+/* The strength is changed at any time, and what counts is on the screen. */
 static int strength(void){
-    write_strength("");CHECK(!ready(0x045));CHECK(logged("DS4 HAPTICS strength=100%"));
-    playing=1;game_begins(1);run_for(1500);int full=last().large;CHECK(full>200 && g_ds4_rumble.haptics==100);
-    write_strength("25\n");run_for(2300);
-    CHECK(g_ds4_rumble.haptics==25 && times("strength=25% from now on")==1 && last().large>45 && last().large<=45+(full-45)/4+1);
-    /* Half a file, none and no number: nothing changes, least of all to full strength. */
-    static const char *const odd[]={"","2","x","0","999"};
-    for(unsigned i=0;i<5;i++){write_strength(odd[i]);run_for(1250);CHECK(g_ds4_rumble.haptics==25);}
-    remove(DS4_HAPTICS_FILE);run_for(2300);CHECK(g_ds4_rumble.haptics==25 && last().large);
+    FILE_SAYS("ds4-haptics","");CHECK(!ready(0x045));
+    CHECK(g_ds4_rumble.strength==25 && haptic_on && shown("DS4 rumble strength 25 of 100, no number in the file")==1);
+    playing=1;game_begins(1);run_for(1500);CHECK(about(last().large,25));
+    /* 5 means 5, and more than 100 means 100. */
+    FILE_SAYS("ds4-haptics","5\n");run_for(2500);
+    CHECK(g_ds4_rumble.strength==5 && shown("strength 5 of 100 from now on")==1 && about(last().large,5));
+    FILE_SAYS("ds4-haptics","400");run_for(2500);CHECK(g_ds4_rumble.strength==100 && shown("strength 100 of 100")==1 && about(last().large,100));
+    /* No number or no file: nothing changes. */
+    FILE_SAYS("ds4-haptics","");run_for(2300);FILE_SAYS("ds4-haptics","x\n");run_for(2300);
+    remove(POORDS4_DATA_DIR "/ds4-haptics");run_for(2300);
+    CHECK(g_ds4_rumble.strength==100 && about(last().large,100) && n_screens==4);
+    /* Two files of nearly the same name: the newer one. */
+    FILE_SAYS("ds4-haptics","70");run_for(50);FILE_SAYS("DS4 Haptics.txt","40");run_for(2500);
+    CHECK(g_ds4_rumble.strength==40 && logged("file=DS4 Haptics.txt files=2") && !shown("strength 70"));
+    FILE_SAYS("ds4-haptics","30");run_for(2500);CHECK(g_ds4_rumble.strength==30 && logged("file=ds4-haptics files=2"));
+    FILE_SAYS("ds4-haptics-old","90");FILE_SAYS("my ds4-haptics","91");mkdir(POORDS4_DATA_DIR "/ds4haptics",0700);run_for(2300);CHECK(g_ds4_rumble.strength==30);
     /* What is there for only one look does not count. */
-    write_strength("40");for(int i=0;i<200 && g_ds4_rumble.haptics_seen!=40;i++)run_for(10);
-    CHECK(g_ds4_rumble.haptics_seen==40);write_strength("400");run_for(700);CHECK(g_ds4_rumble.haptics==25);
-    run_for(1800);CHECK(g_ds4_rumble.haptics==400 && last().large==255 && times("from now on")==2);
-    /* Between games it is not looked at. The next one takes it. */
-    in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());write_strength("50");run_for(1500);CHECK(g_ds4_rumble.haptics==400);
-    game_begins(1);run_for(2500);CHECK(g_ds4_rumble.haptics==50);
+    FILE_SAYS("ds4-haptics","4");for(int i=0;i<200 && g_ds4_rumble.strength_seen!=4;i++)run_for(10);
+    CHECK(g_ds4_rumble.strength_seen==4);FILE_SAYS("ds4-haptics","45");run_for(700);CHECK(g_ds4_rumble.strength==30);
+    run_for(1800);CHECK(g_ds4_rumble.strength==45 && !shown("strength 4 of") && logged("strength=45 from now on file=ds4-haptics files=2"));
+    /* 0: nothing at all, ordinary vibration included. */
+    FILE_SAYS("ds4-haptics","0");run_for(2500);vibrate(0,200,200);run_for(100);
+    CHECK(shown("strength 0 of 100") && !last().large && !last().small);vibrate(0,0,0);
+    /* In a quiet moment a new strength is felt once. */
+    playing=0;run_for(300);int from=copy_reports();FILE_SAYS("ds4-haptics","60");run_for(3000);
+    int n=copy_reports(),edges=0;long on=0,off=0;
+    for(int i=from;i<n;i++){
+        if(seen[i].large && !on){on=seen[i].at;edges++;}
+        if(!seen[i].large && on && !off)off=seen[i].at;
+        CHECK((!seen[i].large || seen[i].large==hap_plain(153,60)) && seen[i].small==seen[i].large && (!off || !seen[i].large));
+    }
+    CHECK(edges==1 && off-on>=250 && off-on<=400);
+    /* Ordinary vibration follows it too. */
+    vibrate(0,57,203);run_for(100);CHECK(last().large==hap_plain(57,60) && last().small==hap_plain(203,60));
+    /* It is taken over between games as well, and the motors rest. */
+    in_game=0;ds4_rumble_feed(NULL,NULL,now_ns());run_for(300);int before=writes();
+    FILE_SAYS("ds4-haptics","50");run_for(2500);CHECK(g_ds4_rumble.strength==50 && !last().large && writes()<=before+3);
     ds4_rumble_stop();return 0;
 }
 /* Without the second switch the game's audio is not even looked at. */
 static int haptics_off(void){
-    CHECK(!ready(0x045));CHECK(!haptic_on && logged("DS4 HAPTICS strength=0%"));
+    CHECK(!ready(0x045));CHECK(!haptic_on && logged("DS4 HAPTICS off") && !shown("strength"));
     tap.state_hooks=1;playing=1;game_begins(1);run_for(400);CHECK(!haptic_reads && !last().large && !tap.port[0].frames && !connects);
-    static const struct {const char *text;unsigned percent;} file[]={{"",0},{"60\n",60},{" 150",150},{"400",400},{"10",10},{"9",0},{"401",0},{"99999",0},{"x",0}};
-    for(unsigned i=0;i<sizeof file/sizeof file[0];i++)CHECK(ds4_rumble_percent(file[i].text)==file[i].percent);
+    vibrate(0,100,57);run_for(100);CHECK(last().large==100 && last().small==57);vibrate(0,0,0);     /* as the game wants it */
+#define TEXT(t) t,sizeof t-1
+    static const struct {const char *text;size_t size;int number;} file[]={{TEXT(""),-1},{TEXT("60\n"),60},{TEXT(" 15"),15},{TEXT("400"),100},{TEXT("5"),5},{TEXT("0"),0},
+        {TEXT("99999999999999999999"),100},{TEXT("x"),-1},{TEXT("25%\r\n"),25},{TEXT("strength = 30 of 100"),30},{TEXT("007"),7},
+        {TEXT("\xef\xbb\xbf" "25"),25},{TEXT("\xff\xfe" "2\0" "5\0" "\r\0\n\0"),25}};
+    for(unsigned i=0;i<sizeof file/sizeof file[0];i++)CHECK(ds4_rumble_number(file[i].text,file[i].size)==file[i].number);
+    static const char *const good[]={"ds4-haptics","ds4-haptics.txt","DS4-Haptics","ds4 haptics","ds4_haptics","ds4haptics","ds4-haptics ","DS4 HAPTICS.TXT"};
+    static const char *const bad[]={"","ds4","ds4-rumble","ds4-haptic","ds4-haptics-off","ds4-haptics.bak","ds4-haptics.txt.old",".ds4-haptics.swp","no-ds4-haptics","ds4-haptics2"};
+    for(unsigned i=0;i<8;i++)CHECK(ds4_rumble_haptics_name(good[i]));
+    for(unsigned i=0;i<10;i++)CHECK(!ds4_rumble_haptics_name(bad[i]));
     ds4_rumble_stop();return 0;
 }
 /* Two reports in a row across the wrap of counter and clock, and what counts
@@ -1251,7 +1292,7 @@ with tempfile.TemporaryDirectory(prefix="poords4-ds4-rumble-") as temporary:
     for name in ("on", "off", "haptics", "strength"):
         built = subprocess.run([cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", *extra, "-I", str(root), "-I", str(payload),
                                 "-DPOORDS4_DATA_DIR=\"%s\"" % (root / name), str(root / "check.c"),
-                                "-o", str(root / (name + ".exe")), "-lpthread"], capture_output=True, text=True)
+                                "-o", str(root / (name + ".exe")), "-lpthread", "-lm"], capture_output=True, text=True)
         build_error += built.stderr if built.returncode else ""
     if not build_error:
         names = subprocess.run([str(root / "on.exe")], capture_output=True, text=True, check=True).stdout.split()

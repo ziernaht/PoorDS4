@@ -13,8 +13,10 @@
  * into motor values too (ds4_haptics.h), and the stronger of both counts. The
  * audio does not tell whose pad it is for, so this needs the DualShock 4 to
  * be the game's only pad. Some games play it only for a pad with haptics; as
- * long as this pad is served, they are told that it has them. The file may
- * hold a strength in percent, which can be changed during a game. */
+ * long as this pad is served, they are told that it has them.
+ *
+ * That file may hold a strength from 0 to 100, for ordinary vibration too. It
+ * can be changed at any time, and the console's screen shows what counts. */
 #ifndef POORDS4_DS4_RUMBLE_H
 #define POORDS4_DS4_RUMBLE_H
 
@@ -23,11 +25,13 @@
 #include "game_rumble_relay.h"
 
 #define DS4_RUMBLE_FILE     POORDS4_DATA_DIR "/ds4-rumble"
-#define DS4_HAPTICS_FILE    POORDS4_DATA_DIR "/ds4-haptics"
 #define DS4_RUMBLE_CHECK_MS 250u
 #define DS4_RUMBLE_SILENT_MS 200u       /* a pad normally sends every few ms */
 #define DS4_HAPTICS_LOG_MS  10000u
-#define DS4_HAPTICS_FILE_MS 1000u       /* how often the strength is read during a game */
+#define DS4_HAPTICS_FILE_MS 1000u       /* how often the strength is read */
+#define DS4_HAPTICS_USUAL   25          /* the strength without a number in the file */
+#define DS4_HAPTICS_SAMPLE_MS 300u      /* a new strength is felt for so long, */
+#define DS4_HAPTICS_SAMPLE  153u        /* as an effect of 60 % */
 #define DS4_RUMBLE_LOST_MS  1000u       /* after this its link may be another one */
 #define DS4_RUMBLE_PULSE_NS UINT64_C(40000000)      /* a pulse too short to be seen lasts this long */
 #define DS4_RUMBLE_KEEP_NS  UINT64_C(250000000)     /* a value lasts so long when it cannot be read */
@@ -68,9 +72,10 @@ typedef struct {
     uint8_t moving, top_large, top_small;
     unsigned slowest_us;        /* longest turn of ds4_rumble_feed */
     /* the game's haptic audio */
-    unsigned haptics;           /* strength in percent, 0: off */
-    unsigned haptics_seen;      /* the one in the file at the last look */
-    uint64_t haptics_look;
+    int haptics;                /* switched on */
+    unsigned strength;          /* 0 to 100, for all vibration while they are on */
+    int strength_seen;          /* the one in the file at the last look */
+    uint64_t strength_look, sample_until;
     HapPort port[POORDS4_HAPTIC_PORTS];
     int haptics_state;          /* last one logged */
     uint8_t top_haptic[2], recent_haptic[2];
@@ -78,6 +83,7 @@ typedef struct {
     intptr_t told_args;
     uint64_t haptics_log;       /* when to log their strength next */
     uint32_t logged_blocks;
+    uint8_t recent_plain[2];    /* the game's own values since the last log line */
 } Ds4Rumble;
 
 static Ds4Rumble g_ds4_rumble = {.slot = -1};
@@ -202,16 +208,39 @@ ds4_rumble_alone(const PoorDS4GameBridgeStatus *status, unsigned slot)
     return slot < POORDS4_MAX_SLOTS && status->slots[slot].active && !others;
 }
 
-/* The strength in the file's text: 10 to 400, anything else is 0. */
-static unsigned
-ds4_rumble_percent(const char *text)
+/* The first number in the file's text, 100 if it is higher, -1 without one.
+ * Some editors write a mark in front, or two bytes for each character. */
+static int
+ds4_rumble_number(const char *text, size_t size)
 {
-    unsigned value = 0, digits = 0;
-    while (*text == ' ')
-        text++;
-    for (; *text >= '0' && *text <= '9' && digits < 4; ++text, ++digits)
-        value = value * 10u + (unsigned)(*text - '0');
-    return digits && value >= 10u && value <= 400u ? value : 0;
+    int value = -1;
+    for (size_t i = 0; i < size; ++i) {
+        if (text[i] >= '0' && text[i] <= '9')
+            value = (value < 0 ? 0 : value) * 10 + (text[i] - '0');
+        else if (text[i] && value >= 0)
+            break;
+        if (value > 100)
+            value = 100;
+    }
+    return value;
+}
+
+/* Whether a file of that name is meant: ds4-haptics in capital or small
+ * letters, with any or no sign between the words, and perhaps .txt. */
+static int
+ds4_rumble_haptics_name(const char *name)
+{
+    const char *want = "ds4haptics";
+    for (; *name && *want; ++name) {
+        char c = *name >= 'A' && *name <= 'Z' ? (char)(*name + 32) : *name;
+        if (c == *want)
+            want++;
+        else if (c != '-' && c != '_' && c != ' ')
+            return 0;
+    }
+    while (*name == ' ')
+        name++;
+    return !*want && (!*name || !strcmp(name, ".txt") || !strcmp(name, ".TXT"));
 }
 
 /* What the game wants of the served pad's motors, from its last request.
@@ -271,52 +300,94 @@ ds4_rumble_request(Ds4Rumble *r, const PoorDS4GameRumbleRelay *route, int read,
 
 #if defined(__PROSPERO__) || defined(POORDS4_DS4_RUMBLE_TEST)
 
-/* Returns 0 when there is no such file. */
-static int
-ds4_rumble_strength(unsigned *percent)
+#include <dirent.h>
+#include <sys/stat.h>
+
+/* Returns how many such files there are. The newest one counts, and its
+ * number, -1 without one, goes to *number. */
+static unsigned
+ds4_rumble_strength(int *number, char *found, size_t size)
 {
-    FILE *file = fopen(DS4_HAPTICS_FILE, "r");
-    if (!file)
+    char path[sizeof POORDS4_DATA_DIR + 64], text[64];
+    unsigned files = 0;
+    struct timespec newest = {0};
+    *number = -1;
+    DIR *folder = opendir(POORDS4_DATA_DIR);
+    if (!folder)
         return 0;
-    char text[16] = {0};
-    (void)!fread(text, 1, sizeof text - 1, file);
-    fclose(file);
-    *percent = ds4_rumble_percent(text);
-    return 1;
+    for (struct dirent *entry; (entry = readdir(folder)) != NULL;) {
+        struct stat info;
+        if (strlen(entry->d_name) > 60 || !ds4_rumble_haptics_name(entry->d_name))
+            continue;
+        snprintf(path, sizeof path, "%s/%s", POORDS4_DATA_DIR, entry->d_name);
+        if (stat(path, &info) != 0 || !S_ISREG(info.st_mode))
+            continue;
+        if (files++ && (info.st_mtim.tv_sec < newest.tv_sec ||
+                        (info.st_mtim.tv_sec == newest.tv_sec && info.st_mtim.tv_nsec <= newest.tv_nsec)))
+            continue;
+        newest = info.st_mtim;
+        FILE *file = fopen(path, "r");
+        size_t length = file ? fread(text, 1, sizeof text, file) : 0;
+        if (file)
+            fclose(file);
+        *number = ds4_rumble_number(text, length);
+        snprintf(found, size, "%s", entry->d_name);
+    }
+    closedir(folder);
+    return files;
+}
+
+/* On the console's screen, because a file that was saved under another name or
+ * in another folder looks just like a strength that makes no difference. */
+static void
+ds4_rumble_show(const Ds4Rumble *r, const char *what, const char *name, unsigned files)
+{
+    char line[128];
+    snprintf(line, sizeof line, "PoorDS4: DS4 rumble strength %u of 100%s", r->strength, what);
+    game_bridge_notify(line);
+    poords4_log("[PoorDS4] DS4 HAPTICS strength=%u%s file=%s files=%u\n", r->strength, what, name, files);
 }
 
 static void
 ds4_rumble_start(void)
 {
+    char name[64] = "";
+    Ds4Rumble *r = &g_ds4_rumble;
     if (access(DS4_RUMBLE_FILE, F_OK) != 0) {
         poords4_log("[PoorDS4] DS4 RUMBLE off, no " DS4_RUMBLE_FILE "\n");
         return;
     }
-    g_ds4_rumble.on = ds4_bt_writer_start();
-    poords4_log("[PoorDS4] DS4 RUMBLE experimental writer started=%d\n", g_ds4_rumble.on);
-    unsigned percent;
-    if (g_ds4_rumble.on && ds4_rumble_strength(&percent))
-        g_ds4_rumble.haptics = percent ? percent : 100u;
-    wireless_ds4_haptic_enable(g_ds4_rumble.haptics != 0);
-    poords4_log("[PoorDS4] DS4 HAPTICS strength=%u%%\n", g_ds4_rumble.haptics);
+    r->on = ds4_bt_writer_start();
+    poords4_log("[PoorDS4] DS4 RUMBLE experimental writer started=%d\n", r->on);
+    unsigned files = r->on ? ds4_rumble_strength(&r->strength_seen, name, sizeof name) : 0;
+    r->haptics = files != 0;
+    wireless_ds4_haptic_enable(r->haptics);
+    if (!r->haptics) {
+        poords4_log("[PoorDS4] DS4 HAPTICS off\n");
+        return;
+    }
+    r->strength = r->strength_seen < 0 ? DS4_HAPTICS_USUAL : (unsigned)r->strength_seen;
+    ds4_rumble_show(r, r->strength_seen < 0 ? ", no number in the file" : "", name, files);
 }
 
-/* Takes over another strength while a game runs. A file that is being written
- * is empty for a moment or ends too early, so a number counts when it is there
- * twice in a row, and a missing one changes nothing. */
+/* Takes over another strength. A file that is being written is empty for a
+ * moment or ends too early, so a number counts when it is there twice in a
+ * row, and a missing one changes nothing. now in ms. */
 static void
 ds4_rumble_adjust(Ds4Rumble *r, uint64_t now)
 {
-    unsigned percent = 0;
-    if (now < r->haptics_look)
+    int number;
+    char name[64] = "";
+    if (!r->haptics || now < r->strength_look)
         return;
-    r->haptics_look = now + DS4_HAPTICS_FILE_MS;
-    (void)ds4_rumble_strength(&percent);
-    if (percent && percent == r->haptics_seen && percent != r->haptics) {
-        r->haptics = percent;
-        poords4_log("[PoorDS4] DS4 HAPTICS strength=%u%% from now on\n", percent);
+    r->strength_look = now + DS4_HAPTICS_FILE_MS;
+    unsigned files = ds4_rumble_strength(&number, name, sizeof name);
+    if (number >= 0 && number == r->strength_seen && (unsigned)number != r->strength) {
+        r->strength = (unsigned)number;
+        r->sample_until = now + DS4_HAPTICS_SAMPLE_MS;
+        ds4_rumble_show(r, " from now on", name, files);
     }
-    r->haptics_seen = percent;
+    r->strength_seen = number;
 }
 
 /* Tells the game that its pad has haptics, or with route NULL that this is
@@ -350,22 +421,28 @@ ds4_rumble_haptics_log(Ds4Rumble *r, const PoorDS4HapticTap *tap, uint64_t now)
     if (now < r->haptics_log)
         return;
     unsigned recent = 0;
-    uint32_t blocks = 0;
+    uint32_t blocks = 0, levels[HAP_LEVELS] = {0};
     for (unsigned i = 0; i < POORDS4_HAPTIC_PORTS; ++i) {
         blocks += tap->port[i].blocks;
         if (r->port[i].recent > recent)
             recent = r->port[i].recent;
         r->port[i].recent = 0;
+        for (unsigned k = 0; k < HAP_LEVELS; ++k)
+            levels[k] += r->port[i].levels[k];
+        memset(r->port[i].levels, 0, sizeof r->port[i].levels);
     }
     if (r->haptics_log)
-        poords4_log("[PoorDS4] DS4 HAPTICS audio blocks=%u strongest=%u.%u%% motors=%u/%u "
+        poords4_log("[PoorDS4] DS4 HAPTICS audio blocks=%u strongest=%u.%u%% levels=%u,%u,%u,%u,%u,%u "
+                    "strength=%u motors=%u/%u vibration=%u/%u "
                     "asked=%u said=0x%x/%u/%d result=0x%x changed=%u\n",
                     blocks - r->logged_blocks, recent * 100u / 32767u, recent * 1000u / 32767u % 10u,
-                    r->recent_haptic[0], r->recent_haptic[1], tap->asked, tap->said[0] & 0xFFFFu,
+                    levels[0], levels[1], levels[2], levels[3], levels[4], levels[5], r->strength,
+                    r->recent_haptic[0], r->recent_haptic[1], r->recent_plain[0], r->recent_plain[1], tap->asked, tap->said[0] & 0xFFFFu,
                     (tap->said[0] >> 16) & 0xFFu, (int)(int16_t)tap->said[1], (unsigned)tap->said_result, tap->changed);
     r->haptics_log = now + DS4_HAPTICS_LOG_MS;
     r->logged_blocks = blocks;
     r->recent_haptic[0] = r->recent_haptic[1] = 0;
+    r->recent_plain[0] = r->recent_plain[1] = 0;
 }
 
 /* The haptic audio as two motor values, 0 when there is none or it cannot be
@@ -393,7 +470,6 @@ ds4_rumble_haptics(Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes,
     ds4_rumble_connect(r, state == 3 && tap.state_hooks && r->pad && r->kind == DS4_RUMBLE_KNOWN ? route : NULL);
     if (state != 3)
         return;
-    ds4_rumble_adjust(r, now);
     for (unsigned i = 0; i < POORDS4_HAPTIC_PORTS; ++i) {
         HapPort *p = &r->port[i];
         const PoorDS4HapticPort *port = &tap.port[i];
@@ -411,7 +487,7 @@ ds4_rumble_haptics(Ds4Rumble *r, const PoorDS4GameRumbleRelay *routes,
         if (p->given_up && !given_up)
             poords4_log("[PoorDS4] DS4 HAPTICS port=0x%x given up: odd=%u unreadable=%u\n",
                         port->port, port->odd, p->bad);
-        hap_convert(p, port, now, r->haptics);
+        hap_convert(p, port, now, r->strength);
         for (unsigned motor = 0; motor < 2 && !route->muted; ++motor)
             if (p->values[motor] > value[motor])
                 value[motor] = (uint8_t)p->values[motor];
@@ -504,6 +580,7 @@ ds4_rumble_service(pid_t reader_pid, intptr_t reader_args, uint64_t now)
     if (!r->on)
         return;
     ds4_bt_writer_tick();
+    ds4_rumble_adjust(r, now);
     if (now < r->next_check)
         return;
     r->next_check = now + DS4_RUMBLE_CHECK_MS;
@@ -559,9 +636,20 @@ ds4_rumble_feed(const PoorDS4GameRumbleRelay *routes, const PoorDS4GameBridgeSta
     int read = route && wireless_ds4_game_rumble_request(route->game_pid, route->game_args,
                                                          route->slot, &command, &published) == 0;
     ds4_rumble_request(r, route, read, &command, published, now);
+    if (r->large > r->recent_plain[0])
+        r->recent_plain[0] = r->large;
+    if (r->small > r->recent_plain[1])
+        r->recent_plain[1] = r->small;
     ds4_rumble_haptics(r, routes, status, now / UINT64_C(1000000), haptic);
-    large = r->large > haptic[0] ? r->large : haptic[0];
-    small = r->small > haptic[1] ? r->small : haptic[1];
+    large = r->haptics ? hap_plain(r->large, r->strength) : r->large;
+    small = r->haptics ? hap_plain(r->small, r->strength) : r->small;
+    if (routes && now / UINT64_C(1000000) < r->sample_until) {
+        uint8_t sample = hap_plain(DS4_HAPTICS_SAMPLE, r->strength);
+        large = large > sample ? large : sample;
+        small = small > sample ? small : sample;
+    }
+    large = large > haptic[0] ? large : haptic[0];
+    small = small > haptic[1] ? small : haptic[1];
     for (unsigned i = 0; i < 2; ++i)
         if (haptic[i] > r->top_haptic[i])
             r->top_haptic[i] = haptic[i];

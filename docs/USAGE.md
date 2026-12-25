@@ -177,23 +177,33 @@ Known limits and risks:
 ### Experimental haptics
 
 Off by default, and only together with `ds4-rumble`. Create a file named
-`/data/poords4/ds4-haptics` and start PoorDS4 again. It may be empty or hold a
-strength from `10` to `400` in percent; without a number it is 100. Effects
-below 9 % of full strength do not move the motors, so that they are not on all
-the time. A strength above 100 also lifts quiet effects above that. Below 100
-all effects stay and become softer, down to the least that turns a motor. It
-does not change ordinary vibration.
+`ds4-haptics` in `/data/poords4/` and start PoorDS4 again. It may hold a
+strength from `0` to `100`; without a number it is 25.
 
-In GTA VI, 100 was far too strong for the person who tested it. To find your
-own value, change the number while the game runs. It counts after about two
-seconds. The file itself must be there when PoorDS4 starts, and deleting it
-takes effect at the next start.
+- Twice the number is about twice as strong. `100` is all that the motors can
+  do and `0` is no vibration. The game's ordinary vibration follows it too.
+- To find your own value, change the number while the game runs. After about two
+  seconds the console's screen shows `DS4 rumble strength N of 100 from now on`,
+  and the DS4 vibrates once with that strength. If neither comes, the file was
+  not saved in that folder or under that name, or the number was the same.
+- Capital letters, a space or `_` instead of the `-`, and `.txt` at the end do
+  not matter. If there are several such files, the one saved last counts.
+- The file must be there when PoorDS4 starts. Deleting it takes effect at the
+  next start.
+
+Effects below 9 % of full strength do not move the motors, so that they are not
+on all the time.
 
 Most PS5 games play their effects as audio for the DualSense's actuators.
 PoorDS4 then measures that audio in the game and turns it into the DS4's two
 motor speeds: lows to the large motor, highs to the small one, and an effect on
 one side to the motor of that side. When a game also sends ordinary vibration,
 the stronger value of each motor is used.
+
+The force of such a motor grows with the square of its speed, so the speed
+follows the root of the audio's level. That an effect twice as loud is then
+about twice as strong comes from a model of the motors, tried with 18 different
+ones in `check_ds4_haptics.py`. No measurement of a DS4's motors was found.
 
 What to expect:
 
@@ -213,19 +223,21 @@ What to expect:
   to what a DualSense would give. A DualSense gets the console's own answer.
 - On a console, both hooks have run in GTA VI on 13.60, and its effects were
   felt. Without the changed answer the game played silence. No other game has
-  been tested with this version. The rule and its constants come from Raid-evel,
-  who tuned them on 13.42.
+  been tested with this version. How strong the effects are now has not been
+  tested on a console yet. The split between the motors, the least level and the
+  rule for one side come from Raid-evel, who tried them on 13.42.
 
 | Line | Meaning |
 | --- | --- |
-| `DS4 HAPTICS strength=N%` | Read at startup. `0` means that the file was missing or rumble is off. `from now on`: changed while a game runs. |
+| `DS4 HAPTICS off` | The file was missing at startup, or rumble is off. |
+| `DS4 HAPTICS strength=N file=NAME files=N` | Read at startup, `from now on`: changed later. The file that counts, and how many there are with such a name. |
 | `DS4 HAPTICS ready` | The hook is in the running game. `the game can ask about its pad`: so is the second one. |
 | `the game is told that its pad has haptics` / `what the console says` | From here on the answer is changed, or not any more. |
 | `the game cannot be read any more` | Normal when a game is closed. |
 | `not available in this game` | The game does not import that function, or it could not be hooked. `haptic_import`, `haptic_hooks` and `state_hooks` in `game-pad-bridge-last.txt` tell which. |
 | `off: not the game's only pad` | Another controller is active in the game. |
 | `port=0x6000N frames=N blocks=N` | The game plays haptic audio in blocks of that length. |
-| `audio blocks=N strongest=N% motors=L/S asked=N said=0x../N/N result=0x0 changed=N` | Every 10 seconds, about the time since the last line: blocks played, the strongest audio, and the strongest motor values made of it. `strongest=0.0%` means that the game played silence. Then, since the game began: how often it asked about the pad, the console's own last answer (output, channels, volume; output `0x4` is a controller), and how many answers were changed. |
+| `audio blocks=N strongest=N% levels=N,N,N,N,N,N strength=N motors=L/S vibration=L/S asked=N said=0x../N/N result=0x0 changed=N` | Every 10 seconds, about the time since the last line: blocks played, the strongest audio, how many pieces of 5.33 ms were in each class (below 3 %, up to 9, 20, 40, 70 and 100 %), the strength setting, the strongest motor values made of it, and the strongest ordinary vibration as the game wants it. `strongest=0.0%` means that the game played silence. Then, since the game began: how often it asked about the pad, the console's own last answer (output, channels, volume; output `0x4` is a controller), and how many answers were changed. |
 | `given up: odd=N unreadable=N` | The audio was not in the known format, so it is no longer read. |
 | `session port=... strongest=N% motors=L/S` | At the end of a game: the strongest audio, and the strongest motor values made of it. |
 
