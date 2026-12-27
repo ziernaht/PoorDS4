@@ -4,6 +4,7 @@ TARGET        := PoorDS4.elf
 EXP_TARGET    := PoorDS4exp.elf
 STATUS_TARGET := PoorDS4-status.elf
 STOP_TARGET   := PoorDS4-stop.elf
+PROBE_TARGET  := PoorDS4-vpad-probe.elf
 WEB_PAGE      := .deps/report_page.c
 
 ifndef PS5_PAYLOAD_SDK
@@ -31,7 +32,7 @@ SDK_STARTUP := $(PS5_PAYLOAD_SDK)/target/lib/crt1.o
 HOST_CC ?= gcc
 PYTHON ?= python3
 
-.PHONY: all audit clean deploy release status stop
+.PHONY: all audit clean deploy release status stop vpad-probe
 
 all: $(TARGET)
 
@@ -58,6 +59,12 @@ stop: $(STOP_TARGET)
 $(STOP_TARGET): stop_game_pad_bridge_main.c $(SDK_STARTUP)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) $(RUNTIME_LIBS)
 
+# Guided hardware test for a system-wide virtual pad (issue 72). Never released.
+vpad-probe: $(PROBE_TARGET)
+
+$(PROBE_TARGET): vpad_probe_main.c wireless_ds4.c $(COMMON_HEADERS) $(SDK_STARTUP)
+	$(CC) $(CFLAGS) -o $@ vpad_probe_main.c $(LDFLAGS) $(BRIDGE_LIBS) -lScePad
+
 # The beta ships one ELF. The status and stop targets are retained only
 # for explicit developer checks and older workflows.
 # Exclude debug paths before the linker computes each release build ID.
@@ -74,7 +81,7 @@ else
 endif
 
 clean:
-	rm -f $(TARGET) $(EXP_TARGET) $(STATUS_TARGET) $(STOP_TARGET) PoorDS4-web.elf $(WEB_PAGE)
+	rm -f $(TARGET) $(EXP_TARGET) $(STATUS_TARGET) $(STOP_TARGET) $(PROBE_TARGET) PoorDS4-web.elf $(WEB_PAGE)
 
 deploy: $(TARGET)
 ifndef PS5_HOST
