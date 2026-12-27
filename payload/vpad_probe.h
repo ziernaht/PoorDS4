@@ -135,6 +135,28 @@ probe_game_front(uint32_t game, uint32_t focus, int overlay)
     return game != 0 && !overlay && (focus == 0 || focus == game);
 }
 
+/* SceSystemStateMgrInfo and SceSystemStateMgrStatus, with the values that
+ * PoorDS4's supervisor uses: shutdown, rest mode, already in it. */
+static inline int
+probe_going_down(uint64_t state, uint64_t status)
+{
+    unsigned now = (unsigned)(state & 0xffffu);
+    return now == 100u || now == 300u || now == 500u || (status & UINT64_C(0x200000)) != 0;
+}
+
+/* What the Bluetooth writer reports in its log lines (ds4_bt_writer.h). */
+typedef enum { PROBE_RUMBLE_NONE, PROBE_RUMBLE_OPEN, PROBE_RUMBLE_READY, PROBE_RUMBLE_STOPPED } ProbeRumble;
+
+static inline ProbeRumble
+probe_rumble_line(const char *text)
+{
+    const char *at = strstr(text, "DS4 RUMBLE ");
+    if (!at) return PROBE_RUMBLE_NONE;
+    return strstr(at, "writer stopped:") ? PROBE_RUMBLE_STOPPED :
+        strstr(at, "writer test done") ? PROBE_RUMBLE_READY :
+        strstr(at, "chip open ") ? PROBE_RUMBLE_OPEN : PROBE_RUMBLE_NONE;
+}
+
 /* "uri=psaccounts:login?deviceId=328461&...": the system asks who is using
  * this controller. Returns its id, or 0 for any other line. */
 static inline uint64_t

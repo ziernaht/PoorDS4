@@ -3,9 +3,10 @@
  * drive one virtual DualSense for the whole console?
  *
  * Developer tool, not part of a release. It hooks no game. It uses PoorDS4's
- * own reader, creates a virtual DualSense for the DS4's user, makes it that
- * user's first pad, sends input to it while a PS5 game is in front, and asks
- * the player what happened.
+ * own reader, creates a virtual DualSense for the DS4's user, sends input to it
+ * while a PS5 game is in front, finds out which step makes the game react, and
+ * then brings the game's vibration back to the DS4. The player is asked what
+ * happened.
  * Everything is written to /data/poords4/vpad-probe.log.
  *
  * What earlier runs on 13.60 showed, and what the design rests on:
@@ -18,13 +19,20 @@
  * - With both pads on one user, two PS5 games did not react to the virtual
  *   one, and the reader's search found no second pad for that user. libScePad
  *   seems to give a user one standard pad, here the DS4 that was there first.
- *   So the virtual pad stays while the DS4 goes off and on again, and the DS4
- *   is read by its device id, as the system's own interface does, because the
- *   user's handle is then meant to be the virtual pad.
+ *   So the virtual pad stayed while the DS4 went off and on again, and the DS4
+ *   was read by its device id, as the system's own interface does, because the
+ *   user's handle is then meant to be the virtual pad. A PS5 game reacted to
+ *   that, also after the DS4 had been off once more. Which of the changes it
+ *   needed is not known: this version tries them one after the other.
+ * - What the game sends for the motors arrives in bytes 3 and 4 of the virtual
+ *   pad's remote setting.
+ * - In this process scePadOpen refuses the user with 0x809b0081, so which pad
+ *   is the user's first one is looked up in the reader's process.
  *
  * The use of the device id as the insert handle follows Ghostcontrol (this
  * repository before 05bb715) and OmniPad CE, the driver request AnyController,
- * all GPL-3.0.
+ * all GPL-3.0. The vibration goes to the DS4 through ds4_bt_writer.h; its
+ * sources and its risks are named there.
  */
 
 /* The reader and its process helpers, unchanged. Included instead of linked
@@ -54,8 +62,13 @@
 #define PROBE_TICK_US 4000u
 #define PROBE_GAP_MS UINT64_C(3000)
 #define PROBE_WAKE_QUIET_MS UINT64_C(12000)
-#define PROBE_TOTAL_MS (UINT64_C(30) * 60u * 1000u)
+#define PROBE_TOTAL_MS (UINT64_C(45) * 60u * 1000u)
 #define PROBE_GAME_MS (UINT64_C(10) * 60u * 1000u)
+#define PROBE_SETTING_MS UINT64_C(8)
+#define PROBE_SILENT_MS UINT64_C(200)       /* as in PoorDS4's own rumble: the DS4 stopped sending, */
+#define PROBE_LINK_OLD_MS UINT64_C(1000)    /* and its link may be another one after that */
+#define PROBE_CHIP_LEAD_MS 150u
+#define PROBE_RUMBLE_MS UINT64_C(45000)     /* three looks for the pad and the longest start-up test */
 
 extern int32_t sceUserServiceInitialize(void *params);
 extern int32_t sceUserServiceGetInitialUser(int32_t *user);
@@ -67,10 +80,8 @@ extern int sceKernelOpenEventFlag(intptr_t *flag, const char *name);
 extern int sceKernelPollEventFlag(intptr_t flag, uint64_t bits, unsigned int mode, uint64_t *result);
 extern int sceKernelCloseEventFlag(intptr_t flag);
 extern int32_t scePadInit(void);
-extern int32_t scePadOpen(int32_t user, int32_t type, int32_t index, const void *parameter);
 extern int32_t scePadClose(int32_t handle);
 extern int32_t scePadReadState(int32_t handle, void *data);
-extern int32_t scePadGetDeviceId(int32_t handle, int32_t *id);
 extern int32_t scePadSetProcessPrivilege(int32_t privilege);
 extern int32_t scePadVirtualDeviceInsertData(int32_t handle, const void *data);
 extern int32_t scePadVirtualDeviceDeleteDevice(int32_t handle);
@@ -99,6 +110,7 @@ static struct {
     uint32_t ds4_next;      /* the id of a DS4 that connected since */
     int ds4_gone;           /* until the DS4 is read again */
     int32_t own_handle;     /* the DS4 in this process, 0 when the reader has it */
+    int32_t user_handle;    /* the user's pad, when the reader's process had it open before */
     PoorDS4PadSource source;
     pid_t reader_pid;
     intptr_t reader_args;
@@ -112,7 +124,6 @@ static struct {
     int hid_fd;
     int completed;
     int forwarding;
-    int everywhere;         /* the home screen needs the virtual pad as well */
     int asking;             /* L3 and R3 are answers, not input */
     uint32_t muted;
     uint64_t insert_ms, setting_ms;
@@ -121,14 +132,21 @@ static struct {
     uint8_t setting[128];
     int setting_known;
     unsigned setting_changes, setting_errors;
-    unsigned peak_large, peak_small;
+    uint8_t large, small;   /* the motors, as the game wants them now */
+    unsigned peak_large, peak_small, pulses;
 
-    intptr_t focus_flag, overlay_flag;
+    int rumble_on;          /* the writer runs */
+    ProbeRumble rumble;     /* what it said last */
+    uint64_t stamp, stamp_ms;   /* the DS4's last report, and when it came */
+
+    intptr_t focus_flag, overlay_flag, state_flag, status_flag;
+    uint64_t state_ms;
     uint64_t game_ms;
     pid_t game_pid;
     uint32_t game_app, focus_app;
     int overlay, game_front, game_seen;
     unsigned front_frames;
+    unsigned presses;       /* of these, the ones with a button pressed */
     GameFocusSlot returning;    /* controls held since before the game was in front */
 
     ProbeBind bind;
@@ -168,6 +186,8 @@ poords4_log(const char *format, ...)
         P.candidate[P.candidate_count].handle = handle;
         P.candidate[P.candidate_count++].id = id;
     }
+    ProbeRumble rumble = probe_rumble_line(text);
+    if (rumble != PROBE_RUMBLE_NONE) P.rumble = rumble;
     if (P.log_quiet || length == 0) return;
     P.log_line_open = text[length - 1u] != '\n';
     if (P.log_fd < 0 || P.log_bytes + length > PROBE_LOG_LIMIT) return;
@@ -185,6 +205,14 @@ probe_notify(const char *message)
 }
 
 static void probe_signal(int number) { (void)number; g_probe_stop = 1; }
+
+/* PoorDS4's Bluetooth writer for the DS4's motors, unchanged. It leaves its
+ * messages to the program that includes it. */
+static void game_bridge_notify(const char *message) { probe_notify(message); }
+#ifndef VPAD_PROBE_WRITER
+#define VPAD_PROBE_WRITER "ds4_bt_writer.h"
+#endif
+#include VPAD_PROBE_WRITER
 
 static int
 probe_elevate(void)
@@ -290,23 +318,27 @@ probe_insert(const ScePadData *frame)
     P.insert_error = result;
 }
 
-/* What games send to the virtual pad. OmniPad CE saw the two motors in bytes
- * 3 and 4 on 11.40; every change is kept so that can be checked here. */
+/* What games send to the virtual pad. The two motors are in bytes 3 and 4, as
+ * OmniPad CE saw it on 11.40; every change is kept, for the other bytes. */
 static void
 probe_poll_setting(uint64_t now)
 {
     uint8_t setting[sizeof(P.setting)];
-    if (now - P.setting_ms < 20u) return;
+    if (now - P.setting_ms < PROBE_SETTING_MS) return;
     P.setting_ms = now;
     memset(setting, 0, sizeof(setting));
     int32_t result = scePadVirtualDeviceGetRemoteSetting(P.handle, setting);
+    if (result == 0 && P.game_front && !P.large && !P.small && (setting[3] || setting[4])) P.pulses++;
+    /* Nothing may go on turning because it cannot be read any more. */
+    P.large = result == 0 && P.game_front ? setting[3] : 0;
+    P.small = result == 0 && P.game_front ? setting[4] : 0;
     if (result != 0) {
         if (P.setting_errors++ == 0)
             poords4_log("[probe] remote setting result=0x%08x\n", (uint32_t)result);
         return;
     }
-    if (setting[3] > P.peak_large) P.peak_large = setting[3];
-    if (setting[4] > P.peak_small) P.peak_small = setting[4];
+    if (P.large > P.peak_large) P.peak_large = P.large;
+    if (P.small > P.peak_small) P.peak_small = P.small;
     if (P.setting_known && !memcmp(setting, P.setting, sizeof(setting))) return;
     P.setting_known = 1;
     memcpy(P.setting, setting, sizeof(setting));
@@ -397,6 +429,42 @@ probe_poll_game(uint64_t now)
     }
 }
 
+/* The two system flags with which PoorDS4's supervisor notices rest mode and
+ * shutdown before they happen. The Bluetooth chip has to be closed by then. */
+static void
+probe_poll_sleep(uint64_t now)
+{
+    uint64_t state = 0, status = 0;
+    if (now - P.state_ms < 100u) return;
+    P.state_ms = now;
+    if (P.state_flag < 0 || sceKernelPollEventFlag(P.state_flag, UINT64_MAX, 2u, &state) != 0) state = 0;
+    if (P.status_flag < 0 || sceKernelPollEventFlag(P.status_flag, UINT64_MAX, 2u, &status) != 0) status = 0;
+    if (!probe_going_down(state, status)) return;
+    poords4_log("[probe] rest mode or shutdown begins state=%u status=0x%llx, ending the test\n",
+                (unsigned)(state & 0xffffu), (unsigned long long)status);
+    g_probe_stop = 1;
+}
+
+/* Tells the writer about the DS4 and passes the motors on. Nothing may be
+ * written to a DS4 that is off: the chip would keep it, for all pads. */
+static void
+probe_drive_rumble(uint64_t now)
+{
+    if (!P.rumble_on) return;
+    int changed = P.pad.connected && P.pad.timestamp != P.stamp;
+    if (changed) {
+        P.stamp = P.pad.timestamp;
+        P.stamp_ms = now;
+    }
+    uint64_t quiet = now - P.stamp_ms;
+    ds4_bt_writer_silent(P.ds4_gone || !P.pad.connected || quiet >= PROBE_SILENT_MS);
+    /* Each connection has its own id, and 0 stands for none. */
+    ds4_bt_writer_pad(P.ds4_gone || !P.pad.connected || quiet >= PROBE_LINK_OLD_MS ? 0 : P.ds4_id);
+    ds4_bt_writer_input(1, changed);
+    ds4_bt_writer_feed(P.large, P.small);
+    ds4_bt_writer_tick();
+}
+
 /* The console must be left alone while it wakes up; see probe_cleanup. */
 static void
 probe_check_gap(uint64_t now)
@@ -432,6 +500,7 @@ probe_tick(void)
             g_probe_stop = 1;
         }
     }
+    probe_poll_sleep(now);
     if (g_probe_stop) return -1;
     probe_poll_klog();
     uint32_t before = P.sequence;
@@ -452,17 +521,18 @@ probe_tick(void)
                 normalize_ds4_sample(&pad);
                 /* A button that was held outside the game must be released
                  * before it counts there. */
-                int wanted = P.game_front || P.everywhere;
-                filter_returning_controls(&P.returning, &pad, !wanted);
-                if (wanted) {
+                filter_returning_controls(&P.returning, &pad, !P.game_front);
+                if (P.game_front) {
                     probe_frame(&frame, &pad, P.muted, us);
                     P.front_frames++;
+                    P.presses += frame.buttons != 0;
                 }
             }
             probe_insert(&frame);
         }
         probe_poll_setting(now);
     }
+    probe_drive_rumble(now);
     usleep(PROBE_TICK_US);
     /* Rest mode most likely fell into that pause: notice it before anything
      * else is called. */
@@ -596,66 +666,99 @@ probe_stop_reader(void)
     return result;
 }
 
+/* The reader's process, stopped, so that libScePad can be called there. Same
+ * steps as in the reader's own start. */
+typedef struct {
+    pid_t pid;
+    intptr_t device_open, user_open, device_id, close_pad, trap;
+    int protection;
+    uint8_t byte;
+} ProbeRemote;
+
+static int
+probe_remote_enter(ProbeRemote *r)
+{
+    const uint8_t int3 = 0xcc;
+    uint32_t library = 0;
+    memset(r, 0, sizeof(*r));
+    r->pid = P.reader_pid;
+    if (sys_ptrace(PT_ATTACH, r->pid, 0, 0) != 0) return -1;
+    if (waitpid(r->pid, NULL, 0) < 0 || get_lib(r->pid, "libScePad", &library) != 0) goto detach;
+    r->device_open = resolve_sym(r->pid, library, "scePadDeviceOpen");
+    r->user_open = resolve_sym(r->pid, library, "scePadOpen");
+    r->device_id = resolve_sym(r->pid, library, "scePadGetDeviceId");
+    r->close_pad = resolve_sym(r->pid, library, "scePadClose");
+    r->trap = kernel_dynlib_fini_addr(r->pid, library);
+    if (!r->trap) r->trap = kernel_dynlib_init_addr(r->pid, library);
+    if (!r->device_open || !r->user_open || !r->device_id || !r->close_pad || !r->trap ||
+        mdbg_copyout(r->pid, r->trap, &r->byte, 1) != 0) {
+        poords4_log("[probe] reader symbols device_open=%d device_id=%d trap=%d\n",
+                    r->device_open != 0, r->device_id != 0, r->trap != 0);
+        goto detach;
+    }
+    r->protection = kernel_get_vmem_protection(r->pid, r->trap, 1);
+    if (r->protection < 0) r->protection = PROT_READ | PROT_EXEC;
+    if (kernel_set_vmem_protection(r->pid, r->trap, 16, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) goto detach;
+    if (pt_io_write(r->pid, r->trap, &int3, 1) == 0) return 0;
+    (void)kernel_set_vmem_protection(r->pid, r->trap, 16, r->protection);
+detach:
+    (void)sys_ptrace(PT_DETACH, r->pid, 0, 0);
+    return -1;
+}
+
+static void
+probe_remote_leave(const ProbeRemote *r)
+{
+    (void)pt_io_write(r->pid, r->trap, &r->byte, 1);
+    (void)kernel_set_vmem_protection(r->pid, r->trap, 16, r->protection);
+    (void)sys_ptrace(PT_DETACH, r->pid, 0, 0);
+}
+
+static int32_t
+probe_remote_call(const ProbeRemote *r, intptr_t function, uint64_t first, uint64_t second, uint64_t third)
+{
+    return (int32_t)pt_call(r->pid, function, r->trap, first, second, third, 0, 0, 0);
+}
+
 /* Points the running reader at one device. It was opened through the user, and
- * such a handle follows the user's first pad. Same steps as in the reader's
- * own start: stop the process, call libScePad there, restore everything. */
+ * such a handle follows the user's first pad. */
 static int32_t
 probe_switch_reader(uint32_t id)
 {
-    const pid_t pid = P.reader_pid;
     const intptr_t handle_at = P.reader_args + (intptr_t)offsetof(RemotePadReaderArgs, pad_handle);
     const intptr_t owned_at = P.reader_args + (intptr_t)offsetof(RemotePadReaderArgs, close_pad_on_exit);
     const intptr_t search_at = P.reader_args + (intptr_t)(offsetof(RemotePadReaderTransport, discovery) +
                                                           offsetof(PoorDS4SourceDiscovery, disabled));
-    const uint8_t int3 = 0xcc;
-    int32_t handle = -1, old = -1, owned = 0, yes = 1;
-    uint32_t library = 0;
-    uint8_t byte = 0;
-    if (remote_reader_copyout(pid, handle_at, &old, sizeof(old)) != 0 ||
-        remote_reader_copyout(pid, owned_at, &owned, sizeof(owned)) != 0 ||
-        sys_ptrace(PT_ATTACH, pid, 0, 0) != 0) return -1;
-    if (waitpid(pid, NULL, 0) < 0) goto detach;
-    if (get_lib(pid, "libScePad", &library) != 0) goto detach;
-    intptr_t device_open = resolve_sym(pid, library, "scePadDeviceOpen");
-    intptr_t user_open = resolve_sym(pid, library, "scePadOpen");
-    intptr_t close_pad = resolve_sym(pid, library, "scePadClose");
-    intptr_t trap = kernel_dynlib_fini_addr(pid, library);
-    if (!trap) trap = kernel_dynlib_init_addr(pid, library);
-    poords4_log("[probe] reader symbols device_open=%d trap=%d\n", device_open != 0, trap != 0);
-    if (!device_open || !user_open || !close_pad || !trap || mdbg_copyout(pid, trap, &byte, 1) != 0) goto detach;
-    int protection = kernel_get_vmem_protection(pid, trap, 1);
-    if (protection < 0) protection = PROT_READ | PROT_EXEC;
-    if (kernel_set_vmem_protection(pid, trap, 16, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) goto detach;
-    if (pt_io_write(pid, trap, &int3, 1) == 0) {
-        handle = (int32_t)pt_call(pid, device_open, trap, id, 0, 0, 0, 0, 0);
-        if (handle < 0 && owned) {
-            /* Perhaps a process may not have the same pad open twice. */
-            int32_t first = handle;
-            (void)pt_call(pid, close_pad, trap, (uint32_t)old, 0, 0, 0, 0, 0);
-            handle = (int32_t)pt_call(pid, device_open, trap, id, 0, 0, 0, 0, 0);
-            poords4_log("[probe] open by id again, first result=0x%08x\n", (uint32_t)first);
-            owned = 0;
-            if (handle < 0) {
-                old = (int32_t)pt_call(pid, user_open, trap, (uint32_t)P.source.user_id, 0,
-                                       (uint32_t)P.source.pad_index, 0, 0, 0);
-                (void)pt_io_write(pid, handle_at, &old, sizeof(old));
-            }
+    ProbeRemote r;
+    int32_t old = -1, owned = 0, yes = 1;
+    if (remote_reader_copyout(P.reader_pid, handle_at, &old, sizeof(old)) != 0 ||
+        remote_reader_copyout(P.reader_pid, owned_at, &owned, sizeof(owned)) != 0 ||
+        probe_remote_enter(&r) != 0) return -1;
+    if (!owned) P.user_handle = old;
+    int32_t handle = probe_remote_call(&r, r.device_open, id, 0, 0);
+    if (handle < 0 && owned) {
+        /* Perhaps a process may not have the same pad open twice. */
+        int32_t first = handle;
+        (void)probe_remote_call(&r, r.close_pad, (uint32_t)old, 0, 0);
+        handle = probe_remote_call(&r, r.device_open, id, 0, 0);
+        poords4_log("[probe] open by id again, first result=0x%08x\n", (uint32_t)first);
+        owned = 0;
+        if (handle < 0) {
+            old = probe_remote_call(&r, r.user_open, (uint32_t)P.source.user_id, 0, (uint32_t)P.source.pad_index);
+            (void)pt_io_write(r.pid, handle_at, &old, sizeof(old));
         }
-        if (handle >= 0) {
-            /* The search for other pads would open the virtual one all the time. */
-            if (pt_io_write(pid, search_at, &yes, sizeof(yes)) != 0 ||
-                pt_io_write(pid, owned_at, &yes, sizeof(yes)) != 0 ||
-                pt_io_write(pid, handle_at, &handle, sizeof(handle)) != 0) {
-                poords4_log("[probe] the reader could not be changed\n");
-                g_probe_stop = 1;
-            }
-            if (owned) (void)pt_call(pid, close_pad, trap, (uint32_t)old, 0, 0, 0, 0, 0);
-        }
-        (void)pt_io_write(pid, trap, &byte, 1);
     }
-    (void)kernel_set_vmem_protection(pid, trap, 16, protection);
-detach:
-    (void)sys_ptrace(PT_DETACH, pid, 0, 0);
+    if (handle >= 0) {
+        /* The search for other pads would open the virtual one all the time. */
+        if (pt_io_write(r.pid, search_at, &yes, sizeof(yes)) != 0 ||
+            pt_io_write(r.pid, owned_at, &yes, sizeof(yes)) != 0 ||
+            pt_io_write(r.pid, handle_at, &handle, sizeof(handle)) != 0) {
+            poords4_log("[probe] the reader could not be changed\n");
+            g_probe_stop = 1;
+        }
+        if (owned) (void)probe_remote_call(&r, r.close_pad, (uint32_t)old, 0, 0);
+    }
+    probe_remote_leave(&r);
     return handle;
 }
 
@@ -824,29 +927,44 @@ probe_log_table(const char *when)
                 virtual_pad ? virtual_pad->user : 0, (uint32_t)P.source.user_id);
 }
 
-typedef enum { PROBE_FIRST_UNKNOWN, PROBE_FIRST_DS4, PROBE_FIRST_VIRTUAL } ProbeFirst;
-
-/* Opens the user's pad as a game does and looks which one that is. */
-static ProbeFirst
+/* Opens the user's pad as a game does and looks which one that is. Done in the
+ * reader's process: the console refuses it in this one. */
+static void
 probe_first_pad(const char *when)
 {
-    ScePadData pad;
-    int32_t id = -1, id_result = -1, read_result = -1;
-    memset(&pad, 0, sizeof(pad));
-    int32_t handle = scePadOpen(P.source.user_id, 0, 0, NULL);
-    if (handle >= 0) {
-        id_result = scePadGetDeviceId(handle, &id);
-        read_result = scePadReadState(handle, &pad);
-        (void)scePadClose(handle);
+    /* The search does not run any more, so its last result is free to use. */
+    const intptr_t id_at = P.reader_args + (intptr_t)(offsetof(RemotePadReaderTransport, discovery) +
+                                                      offsetof(PoorDS4SourceDiscovery, pending_device));
+    const intptr_t reading_at = P.reader_args + (intptr_t)offsetof(RemotePadReaderArgs, pad_handle);
+    const int32_t none = -1;
+    int32_t handle = -1, result = -1, id = -1, reading = -1;
+    ProbeRemote r;
+    /* Otherwise the reader still has the user's pad open itself. */
+    if (P.own_handle <= 0 && P.reader_pid > 0 &&
+        remote_reader_copyout(P.reader_pid, reading_at, &reading, sizeof(reading)) == 0 &&
+        probe_remote_enter(&r) == 0) {
+        if (pt_io_write(r.pid, id_at, &none, sizeof(none)) == 0) {
+            handle = P.user_handle > 0 ? P.user_handle :
+                probe_remote_call(&r, r.user_open, (uint32_t)P.source.user_id, 0, 0);
+            if (handle >= 0) {
+                result = probe_remote_call(&r, r.device_id, (uint32_t)handle, (uint64_t)id_at, 0);
+                /* Only what was opened here, and that may be the reader's own handle. */
+                if (handle != P.user_handle && handle != reading) (void)probe_remote_call(&r, r.close_pad, (uint32_t)handle, 0, 0);
+            }
+        }
+        probe_remote_leave(&r);
+        if (result == 0) (void)remote_reader_copyout(P.reader_pid, id_at, &id, sizeof(id));
     }
-    ProbeFirst first = (uint32_t)id == P.virtual_id ? PROBE_FIRST_VIRTUAL :
-        (uint32_t)id == P.ds4_id ? PROBE_FIRST_DS4 : PROBE_FIRST_UNKNOWN;
-    poords4_log("RESULT first_%s=%s handle=0x%08x id_result=0x%08x id=0x%x read=0x%08x connected=%u "
-                "sticks=%u,%u,%u,%u\n", when,
-                first == PROBE_FIRST_VIRTUAL ? "virtual" : first == PROBE_FIRST_DS4 ? "ds4" : "unknown",
-                (uint32_t)handle, (uint32_t)id_result, (uint32_t)id, (uint32_t)read_result, pad.connected,
-                pad.leftStick.x, pad.leftStick.y, pad.rightStick.x, pad.rightStick.y);
-    return first;
+    probe_resume_clock();
+    poords4_log("RESULT first_%s=%s handle=0x%08x id_result=0x%08x id=0x%x\n", when,
+                id <= 0 ? "unknown" : (uint32_t)id == P.virtual_id ? "virtual" :
+                (uint32_t)id == P.ds4_id ? "ds4" : "other", (uint32_t)handle, (uint32_t)result, (uint32_t)id);
+    /* Closing that handle must not have ended the other one. */
+    uint32_t before = P.sequence;
+    if (probe_wait(200) == 0 && P.sequence == before && !P.ds4_gone) {
+        poords4_log("[probe] the reader went quiet after that\n");
+        (void)probe_read_by_id(P.ds4_id);
+    }
 }
 
 /* ---- the test ---------------------------------------------------------- */
@@ -892,16 +1010,16 @@ probe_follow_ds4(const char *when)
 
 static int probe_ready(void) { return !g_probe_stop && P.reader_pid > 0 && P.handle > 0; }
 
+/* Until the player holds L3 and R3 together in the game. */
 static int
-probe_play(void)
+probe_play(const char *key, const char *text)
 {
     ProbeHold hold = {0};
     uint64_t start = probe_ms();
     unsigned inserts = P.inserts, errors = P.insert_errors, changes = P.setting_changes;
-    P.frames = P.disconnected = P.intercepted = P.read_errors = P.front_frames = 0;
-    P.peak_large = P.peak_small = 0;
-    probe_notify("PoorDS4 test: start a PS5 game and play with the DS4. If it already runs, close it first. "
-                 "When you are done, hold L3 and R3 together for 3 seconds in the game.");
+    P.frames = P.disconnected = P.intercepted = P.read_errors = P.front_frames = P.presses = 0;
+    P.peak_large = P.peak_small = P.pulses = 0;
+    probe_notify(text);
     while (probe_ms() - start < PROBE_GAME_MS) {
         if (probe_tick() != 0) break;
         if (probe_ds4_lost() && probe_follow_ds4("play") != 0) return -1;
@@ -910,13 +1028,12 @@ probe_play(void)
         if ((buttons & (PROBE_BTN_L3 | PROBE_BTN_R3)) != (PROBE_BTN_L3 | PROBE_BTN_R3)) buttons = 0;
         if (probe_hold(&hold, buttons, probe_ms(), PROBE_FINISH_MS)) break;
     }
-    poords4_log("RESULT play_seconds=%llu reports=%u in_game=%u disconnected=%u intercepted=%u read_errors=%u "
-                "inserts=%u insert_errors=%u\n",
-                (unsigned long long)((probe_ms() - start) / 1000u), P.frames, P.front_frames, P.disconnected,
-                P.intercepted, P.read_errors, P.inserts - inserts, P.insert_errors - errors);
-    poords4_log("RESULT rumble_changes=%u byte3_peak=%u byte4_peak=%u read_errors=%u\n",
-                P.setting_changes - changes, P.peak_large, P.peak_small, P.setting_errors);
-    poords4_log("RESULT game_seen=%s\n", P.game_seen ? "yes" : "no");
+    poords4_log("RESULT play_%s=%s seconds=%llu reports=%u in_game=%u presses=%u disconnected=%u intercepted=%u "
+                "read_errors=%u inserts=%u insert_errors=%u\n", key, P.game_seen ? "game" : "no-game",
+                (unsigned long long)((probe_ms() - start) / 1000u), P.frames, P.front_frames, P.presses,
+                P.disconnected, P.intercepted, P.read_errors, P.inserts - inserts, P.insert_errors - errors);
+    poords4_log("RESULT motors_%s=%u peaks=%u/%u setting_changes=%u setting_errors=%u\n", key,
+                P.pulses, P.peak_large, P.peak_small, P.setting_changes - changes, P.setting_errors);
     return g_probe_stop ? -1 : 0;
 }
 
@@ -925,7 +1042,7 @@ static int
 probe_off_and_on(const char *when)
 {
     uint64_t start = probe_ms();
-    probe_notify("PoorDS4 test: turn the DS4 off by holding PS for 10 seconds. "
+    probe_notify("PoorDS4 test: leave the game open and turn the DS4 off by holding PS for 10 seconds. "
                  "Then press PS once to turn it on again.");
     while (probe_ms() - start < 60000u && !probe_ds4_lost())
         if (probe_tick() != 0) return -1;
@@ -935,33 +1052,135 @@ probe_off_and_on(const char *when)
     }
     /* The system gives the DS4 to its user in that time. */
     if (probe_follow_ds4(when) != 0 || probe_wait(2000) != 0) return -1;
-    probe_log_table(when);
-    (void)probe_first_pad(when);
     return 1;
 }
 
-/* Makes the virtual pad the user's first one. What a game does with it is
- * asked later in any case: this process may be treated differently. */
+/* Asks whether the game reacts now. A no counts only when the game got a press
+ * from the virtual pad. Returns 1 for yes, 0 for no or no answer, -1 when the
+ * test has to end. */
 static int
-probe_put_first(void)
+probe_try_game(const char *step)
 {
-    ProbeFirst before = probe_first_pad("both");
-    int32_t result = P.bind ? P.bind(P.ds4_id, P.source.user_id) : -1;
-    probe_resume_clock();
-    if (probe_wait(1000) != 0) return -1;
-    poords4_log("RESULT rebind=%s result=0x%08x\n", result == 0 ? "ok" : "failed", (uint32_t)result);
-    if (probe_first_pad("rebound") == PROBE_FIRST_VIRTUAL && before == PROBE_FIRST_DS4) return 0;
-    return probe_off_and_on("pad_first") < 0 ? -1 : 0;
+    char key[48];
+    int answer = -1;
+    probe_first_pad(step);
+    probe_log_table(step);
+    (void)snprintf(key, sizeof(key), "game_reacts_%s", step);
+    for (unsigned round = 0; round < 2u && probe_ready(); ++round) {
+        P.presses = 0;
+        answer = probe_ask(key, "PoorDS4 test: go to the game and press some buttons. Does it react to the DS4 now?",
+                           120000);
+        poords4_log("RESULT presses_%s=%u\n", step, P.presses);
+        if (answer != 0 || P.presses) break;
+        probe_notify("PoorDS4 test: the game has not got a button from the DS4 yet. The question comes again.");
+        if (probe_wait(3000) != 0) return -1;
+    }
+    return !probe_ready() ? -1 : answer == 1;
+}
+
+/* Which step makes the game react to the virtual pad? From the one that asks
+ * the least of the player to the ones that worked before. The game stays open
+ * for as long as possible. Returns as probe_try_game. */
+static int
+probe_find_step(void)
+{
+    static const char *const steps[] = {"added", "rebound", "returned", "restarted"};
+    int reacts = 0;
+    unsigned step = 0;
+    if (probe_play("start", "PoorDS4 test: start a PS5 game. When you can play, hold L3 and R3 together for "
+                            "3 seconds in the game.") != 0) return -1;
+    for (; step < 4u; ++step) {
+        unsigned screens = P.other_screens;
+        if (step == 1u) {
+            int32_t result = P.bind ? P.bind(P.ds4_id, P.source.user_id) : -1;
+            probe_resume_clock();
+            poords4_log("RESULT rebind=%s result=0x%08x\n", result == 0 ? "ok" : "failed", (uint32_t)result);
+            if (probe_wait(1000) != 0) return -1;
+        } else if (step == 2u) {
+            int back = probe_off_and_on(steps[step]);
+            if (back < 0) return -1;
+            if (!back) continue;
+        } else if (step == 3u &&
+                   probe_play("restart", "PoorDS4 test: close the game completely and start it again. When you can "
+                                         "play, hold L3 and R3 together for 3 seconds in the game.") != 0) return -1;
+        reacts = probe_try_game(steps[step]);
+        if (reacts >= 0 && P.other_screens != screens)
+            (void)probe_ask("user_screen_seen", "PoorDS4 test: did the PS5 ask on the screen who is using the "
+                                                "controller?", 60000);
+        if (reacts != 0) break;
+    }
+    if (reacts < 0 || !probe_ready()) return -1;
+    poords4_log("RESULT needed=%s\n", reacts ? steps[step] : "none-worked");
+    return reacts;
+}
+
+/* Starts the Bluetooth writer. Returns 1 when it is ready, 0 when it is not,
+ * -1 when the test has to end. */
+static int
+probe_start_rumble(void)
+{
+    ScePadData neutral;
+    uint8_t caps[16];
+    memset(caps, 0xff, sizeof(caps));
+    probe_notify("PoorDS4 test: now the vibration. Keep the DS4 on. In a few seconds it vibrates once.");
+    P.stamp_ms = probe_ms();
+    P.rumble_on = ds4_bt_writer_start();
+    if (P.rumble_on) {
+        /* The writer gives a pad time after it was named, then it opens the
+         * chip. PoorDS4 does that with the payload's own credentials. Whether
+         * it works with raised ones is not known, so they are put back for
+         * that moment. The virtual pad gets nothing meanwhile. */
+        if (probe_wait(BTW_JOIN_MS - PROBE_CHIP_LEAD_MS) != 0) return -1;
+        probe_neutral(&neutral, sceKernelGetProcessTime());
+        probe_insert(&neutral);
+        (void)kernel_set_ucred_caps(getpid(), P.saved_caps);
+        (void)kernel_set_ucred_authid(getpid(), P.saved_authid);
+        uint64_t start = probe_ms();
+        while (P.rumble == PROBE_RUMBLE_NONE && probe_ms() - start < 1000u) {
+            usleep(1000);
+            ds4_bt_writer_tick();
+        }
+        (void)kernel_set_ucred_authid(getpid(), PROBE_AUTH_PAD);
+        (void)kernel_set_ucred_caps(getpid(), caps);
+        probe_resume_clock();
+        while (P.rumble < PROBE_RUMBLE_READY && probe_ms() - start < PROBE_RUMBLE_MS) {
+            if (probe_tick() != 0) return -1;
+            if (probe_ds4_lost() && probe_follow_ds4("rumble") != 0) return -1;
+        }
+    }
+    poords4_log("RESULT rumble=%s\n", !P.rumble_on ? "not-started" : P.rumble == PROBE_RUMBLE_READY ? "ready" :
+                P.rumble == PROBE_RUMBLE_STOPPED ? "stopped" : "not-ready");
+    return P.rumble == PROBE_RUMBLE_READY;
+}
+
+static int
+probe_try_rumble(void)
+{
+    int ready = probe_start_rumble();
+    if (ready < 0) return -1;
+    if (!ready) {
+        probe_notify("PoorDS4 test: the vibration could not be started. The reason is in the log.");
+        return 0;
+    }
+    (void)probe_ask("rumble_test_felt", "PoorDS4 test: did the DS4 vibrate just now?", 60000);
+    const char *text = "PoorDS4 test: play on where the game vibrates. When you are done, hold L3 and R3 together for "
+                       "3 seconds in the game.";
+    for (unsigned round = 0; round < 2u && probe_ready(); ++round) {
+        if (probe_play("rumble", text) != 0) return -1;
+        if (P.pulses) break;
+        text = "PoorDS4 test: the game has not sent any vibration yet. Play on where it should vibrate, then hold L3 "
+               "and R3 together for 3 seconds in the game.";
+    }
+    if (!probe_ready()) return -1;
+    (void)probe_ask("game_rumble_felt", "PoorDS4 test: did the DS4 vibrate in the game?", 60000);
+    /* Writing to the DS4 must not have cost its input. */
+    (void)probe_measure_reader("rumble", 2000);
+    return 0;
 }
 
 static void
 probe_run(void)
 {
-    static const struct { const char *key, *text; } questions[] = {
-        {"game_double_input", "PoorDS4 test: did one press count twice in the game?"},
-        {"ds4_message", "PoorDS4 test: did the PS5 say that this controller does not work with the game?"},
-        {"game_rumble_expected", "PoorDS4 test: should the game have vibrated while you played?"},
-    };
     probe_notify("PoorDS4 pad test: turn on your DS4 and wait. Do not turn on another controller.");
     if (probe_start_reader(120000) != 0) {
         poords4_log("RESULT reader=not-found\n");
@@ -976,46 +1195,42 @@ probe_run(void)
     }
     if (probe_add_pad() != 0 || probe_start_forwarding("both") != 0 || probe_wait(3000) != 0) return;
     poords4_log("RESULT user_screen_requests=%u\n", P.user_screens);
-    probe_log_table("added");
-    if (probe_put_first() != 0) return;
-    if (probe_ask("home_reacts", "PoorDS4 test: press right on the d-pad. Does the home screen still react "
-                                 "to the DS4?", 60000) == 0) {
-        P.everywhere = 1;
-        (void)probe_ask("home_reacts_now", "PoorDS4 test: press right on the d-pad again. Does the home screen "
-                                           "react now?", 60000);
-    }
-    if (!probe_ready() || probe_play() != 0) return;
-    (void)probe_first_pad("played");
-    int reacts = probe_ask("game_reacts", "PoorDS4 test: did the game react to the DS4?", 60000);
-    for (unsigned i = 0; i < sizeof(questions) / sizeof(questions[0]) && probe_ready(); ++i)
-        (void)probe_ask(questions[i].key, questions[i].text, 60000);
-    if (!probe_ready()) return;
-    if (reacts == 1) {
-        int back = probe_off_and_on("reconnect");
-        if (back < 0) return;
-        if (back) (void)probe_ask("game_reacts_again",
-                                  "PoorDS4 test: go back to the game. Does it react to the DS4 again?", 120000);
-    }
+    int reacts = probe_find_step();
+    /* Last, because it touches the console's Bluetooth chip. */
+    if (reacts < 0 || (reacts && probe_try_rumble() != 0)) return;
     P.completed = probe_ready();
+}
+
+/* Calls into the system right after rest mode have left other payloads' users
+ * with a grey screen (OmniPad CE, src/rest.h). */
+static void
+probe_let_it_wake(void)
+{
+    probe_check_gap(probe_ms());
+    if (!P.woke) return;
+    P.woke = 0;
+    uint64_t start = probe_ms();
+    while (probe_ms() - start < PROBE_WAKE_QUIET_MS) usleep(100000);
+    probe_resume_clock();
 }
 
 static void
 probe_cleanup(void)
 {
     P.forwarding = 0;
-    if (P.woke) {
-        /* Calls into the system right after rest mode have left other
-         * payloads' users with a grey screen (OmniPad CE, src/rest.h). */
-        uint64_t start = probe_ms();
-        while (probe_ms() - start < PROBE_WAKE_QUIET_MS) usleep(100000);
-    }
+    ds4_bt_writer_quit();       /* its own thread stops the motors and closes the chip */
+    probe_let_it_wake();
     (void)probe_remove_pad();
+    ds4_bt_writer_stop();
+    probe_let_it_wake();
     probe_close_own();
     (void)probe_stop_reader();
     if (P.klog_fd >= 0) close(P.klog_fd);
     if (P.hid_fd >= 0) close(P.hid_fd);
     if (P.focus_flag >= 0) (void)sceKernelCloseEventFlag(P.focus_flag);
     if (P.overlay_flag >= 0) (void)sceKernelCloseEventFlag(P.overlay_flag);
+    if (P.state_flag >= 0) (void)sceKernelCloseEventFlag(P.state_flag);
+    if (P.status_flag >= 0) (void)sceKernelCloseEventFlag(P.status_flag);
     if (P.elevated) {
         (void)kernel_set_ucred_caps(getpid(), P.saved_caps);
         (void)kernel_set_ucred_authid(getpid(), P.saved_authid);
@@ -1035,7 +1250,7 @@ int
 main(void)
 {
     P.log_fd = P.lock_fd = P.klog_fd = P.hid_fd = -1;
-    P.focus_flag = P.overlay_flag = -1;
+    P.focus_flag = P.overlay_flag = P.state_flag = P.status_flag = -1;
     P.game_pid = -1;
     P.reader_pid = -1;
     P.start_ms = probe_ms();
@@ -1054,7 +1269,7 @@ main(void)
     (void)sigaction(SIGTERM, &action, NULL);
     (void)sigaction(SIGINT, &action, NULL);
     (void)sigaction(SIGHUP, &action, NULL);
-    poords4_log("[probe] virtual pad probe version=4 poords4=%s firmware=0x%08x\n",
+    poords4_log("[probe] virtual pad probe version=5 poords4=%s firmware=0x%08x\n",
                 POORDS4_VERSION, kernel_get_fw_version());
 
     int32_t pad_result = -1;
@@ -1064,10 +1279,6 @@ main(void)
     void *mbus = dlopen("/system/common/lib/libSceMbus.sprx", RTLD_NOW | RTLD_GLOBAL);
     if (!mbus) mbus = dlopen("libSceMbus.sprx", RTLD_NOW | RTLD_GLOBAL);
     if (mbus) P.bind = (ProbeBind)(uintptr_t)dlsym(mbus, "sceMbusBindDeviceWithUserId");
-    /* Only OmniPad CE names these two. Not called, just looked up. */
-    poords4_log("[probe] unbind_user=%d unbind=%d\n",
-                mbus && dlsym(mbus, "sceMbusUnbindDeviceWithUserId") != NULL,
-                mbus && dlsym(mbus, "sceMbusUnbindDevice") != NULL);
     pad_result = scePadInit();
     int32_t privilege = scePadSetProcessPrivilege(1);
     poords4_log("[probe] setup elevated=%d mbus=%d bind=%d pad=0x%08x privilege=0x%08x\n",
@@ -1075,6 +1286,8 @@ main(void)
                 (uint32_t)pad_result, (uint32_t)privilege);
     P.focus_flag = probe_open_flag("SceShellCoreUtilAppFocus");
     P.overlay_flag = probe_open_flag("SceShellCoreUtilPowerControl");
+    P.state_flag = probe_open_flag("SceSystemStateMgrInfo");
+    P.status_flag = probe_open_flag("SceSystemStateMgrStatus");
     /* Only the kernel log tells the id under which the DS4 comes back. */
     if (elevated != 0 || pad_result != 0 || probe_open_klog() != 0) {
         poords4_log("RESULT setup=failed\n");

@@ -55,6 +55,13 @@ int main(void) {
     CHECK(probe_game_front(5, 5, 0) && !probe_game_front(5, 6, 0) && !probe_game_front(5, 5, 1));
     CHECK(probe_game_front(5, 0, 0) && !probe_game_front(0, 0, 0) && !probe_game_front(0, 6, 0));
 
+    CHECK(probe_going_down(300, 0) && probe_going_down(0x5550064, 0) && probe_going_down(500, 0));
+    CHECK(probe_going_down(0, 0x200001) && !probe_going_down(200, 0x1fffff) && !probe_going_down(0, 0));
+    CHECK(probe_rumble_line("9.1 [PoorDS4] DS4 RUMBLE chip open nodes 0.2=1286:2059/81/01\n") == PROBE_RUMBLE_OPEN);
+    CHECK(probe_rumble_line("DS4 RUMBLE writer test done, the pad goes on link=0x00b") == PROBE_RUMBLE_READY);
+    CHECK(probe_rumble_line("DS4 RUMBLE writer stopped: the chip is gone") == PROBE_RUMBLE_STOPPED);
+    CHECK(!probe_rumble_line("DS4 RUMBLE writer closed=1 written=4") && !probe_rumble_line("chip open "));
+
     CHECK(probe_user_screen("#LOGIN MGR# uri=psaccounts:login?deviceId=328461&deviceUniqueId=4611") == 0x5030d);
     CHECK(!probe_user_screen("#LOGIN MGR# uri=psaccounts:login?deviceId=&x"));
 
@@ -116,6 +123,7 @@ WORLD = r'''
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,27 +147,35 @@ void poords4_log(const char *format, ...);
 #define SHELL 0x60000001u
 #define CROSS 0x4000u
 #define USER_HANDLE 0x3030300
-#define OWN_USER 0x1001
 #define OWN_ID 0x1002
 #define ARGS 0x9000
 #define TRAP 0x7000
+#define BTW_JOIN_MS 1000
 typedef struct { int32_t pad_handle, close_pad_on_exit; } RemotePadReaderArgs;
-typedef struct { uint32_t other, disabled; } PoorDS4SourceDiscovery;
+typedef struct { uint32_t other, disabled; int32_t pending_device; } PoorDS4SourceDiscovery;
 typedef struct { RemotePadReaderArgs input; PoorDS4SourceDiscovery discovery; } RemotePadReaderTransport;
 typedef struct { uint32_t app_id; uint64_t unknown1; char title_id[14]; char unknown2[0x3c]; } GameBridgeAppInfo;
 static struct {
     uint64_t us;
     const char *scenario;
-    int klog[2], ds4_on, reader, pad, added, deleted, bound, elevated, slept, early_calls;
+    int klog[2], ds4_on, reader, pad, added, deleted, bound, elevated, caps, slept, early_calls;
     uint64_t added_at, removed_line_at, added_line_at, lost_at, ds4_since;
     uint32_t ds4_id, lost_id;
     int flipped, off_requests, id_attempts, returns;
     /* the reader's process */
     RemotePadReaderTransport remote;
     int attached, protection, opened;
-    struct { int32_t handle; uint32_t id; } slot[8];    /* id 0: opened through the user */
-    int own_user;
+    struct { int32_t handle; uint32_t id; int dead; } slot[8];  /* id 0: opened through the user */
     uint32_t own_id;
+    /* the Bluetooth writer */
+    struct {
+        int started, quit, stopped, silent, opened, ready, over, plain;
+        uint32_t pad;
+        uint64_t open_at, pulse_at, ready_at, quit_at, zero_at, front_at, started_at;
+        const char *line[8], *screen[8];
+        unsigned in, out, felt, unsafe;
+        uint8_t large, small, top_large, top_small;
+    } bt;
     uint8_t trap;
     /* what the player does */
     uint32_t button, tail;
@@ -167,7 +183,9 @@ static struct {
     int playing, dropped;
     uint64_t button_from, button_to, off_at, on_at, wake_at;
     uint64_t game_from, game_to_front, play_until, home_from, overlay_from, overlay_to;
-    int muted_question, looking, questions, again;
+    int muted_question, looking, questions, tries, games, game_virtual, broken;
+    uint64_t cross_from, cross_to, announce_at, sleep_at, vibrates_from;
+    unsigned seen_felt;
     /* what the virtual pad shows, and what must never happen */
     ScePadData last;
     uint32_t leaked, game_presses, game_got, beside_game, early_cross, stuck;
@@ -183,7 +201,53 @@ static int in_front(void) { return W.game_to_front && ms() >= W.game_to_front &&
 static int first_is_virtual(void) {
     if (!W.pad || !W.ds4_on) return W.pad;
     if (is("ds4-always-first")) return 0;
+    if (is("new-one-first")) return 1;
     return W.flipped || W.ds4_since > W.added_at;
+}
+/* Whether the game takes the virtual pad. Some look only when they start. */
+static int game_takes(void) { return is("looks-once") ? W.game_virtual : first_is_virtual(); }
+static void bt_says(const char *line, const char *screen) {
+    W.bt.line[W.bt.in % 8] = line; W.bt.screen[W.bt.in++ % 8] = screen;
+}
+/* The writer's thread, as far as the probe can see it. */
+static void bt_runs(void) {
+    if (!W.bt.started || W.bt.quit || W.bt.over) return;
+    if (W.bt.open_at && ms() >= W.bt.open_at && W.bt.pad) {
+        W.bt.open_at = 0;
+        W.bt.plain = !W.elevated && !W.caps;
+        W.wrong |= W.last.buttons != 0;     /* it gets no input for a while now */
+        if (is("bt-no-chip")) {
+            bt_says("writer stopped: Bluetooth chip not opened, nodes 0.2=x", "PoorDS4: DualShock 4 rumble is not available");
+            W.bt.over = 1;
+            return;
+        }
+        W.bt.opened = 1;
+        bt_says("chip open nodes 0.2=1286:2059/81/01", NULL);
+        W.bt.pulse_at = is("bt-no-pad") ? 0 : ms() + 3500;
+        W.bt.ready_at = is("bt-no-pad") ? 0 : ms() + 6500;
+        if (is("bt-drop")) { W.off_at = ms() + 1000; W.on_at = ms() + 6000; }
+    }
+    /* A test that is not over does not survive the end of the input. */
+    if (W.bt.ready_at && (W.bt.silent || !W.bt.pad)) {
+        bt_says("writer stopped: the pad's input ended after the chip was read written=0 failed=0",
+                "PoorDS4: DualShock 4 stopped answering, rumble is off");
+        W.bt.ready_at = 0; W.bt.over = 1;
+    }
+    if (W.bt.ready_at && W.bt.pulse_at && ms() >= W.bt.pulse_at) { W.bt.pulse_at = 0; W.bt.felt++; }
+    if (W.bt.ready_at && ms() >= W.bt.ready_at) {
+        W.bt.ready_at = 0; W.bt.ready = 1;
+        bt_says("writer test done, the pad goes on link=0x00b test_reports=4 failed=0", "PoorDS4: DualShock 4 rumble is ready");
+    }
+    if (in_front()) W.bt.front_at = ms();
+    if (W.bt.ready && W.bt.pad && !W.bt.silent && (W.bt.large || W.bt.small)) {
+        W.bt.felt++;
+        if (W.bt.large > W.bt.top_large) W.bt.top_large = W.bt.large;
+        if (W.bt.small > W.bt.top_small) W.bt.top_small = W.bt.small;
+        /* The game must want it, the DS4 must be there, and a link from before
+         * it was off may not be used, even when the id is the same again. */
+        if (ms() > W.bt.front_at + 20 || (!W.ds4_on && ms() > W.lost_at + 260) ||
+            (W.ds4_on && W.lost_id == W.ds4_id && W.lost_at > W.bt.started_at && W.bt.zero_at < W.lost_at)) W.bt.unsafe++;
+    }
 }
 static void klog(const char *format, ...) {
     char line[256];
@@ -203,6 +267,9 @@ static int sim_usleep(unsigned us) {
     if (W.slept == 1 && (in_front() || (is("rest-early") && W.pad && ms() > W.added_at + 300))) {
         W.slept = 2; W.us += 1200ull * 1000000; W.wake_at = ms();
     }
+    if (W.sleep_at && ms() >= W.sleep_at) { W.sleep_at = 0; W.us += 1200ull * 1000000; W.wake_at = ms(); }
+    bt_runs();
+    if (W.playing && W.home_from && ms() > W.home_from + 2000) W.home_from = 0;     /* back to the game */
     if (W.off_at && ms() >= W.off_at) {
         W.off_at = 0; W.ds4_on = 0; W.lost_at = ms(); W.lost_id = W.ds4_id;
         W.removed_line_at = ms() + 15;
@@ -225,6 +292,7 @@ static int sim_usleep(unsigned us) {
     }
     if (W.on_at && ms() >= W.on_at) {
         W.on_at = 0; W.ds4_on = 1; W.ds4_since = ms(); W.flipped = 0; W.id_attempts = 0;
+        W.home_from = W.game_to_front ? ms() : 0;       /* the PS button leads out of the game */
         if (!is("same-id")) W.ds4_id += 0x60000;
         klog("<118>[Umm] processMbusEvent() event=DEVICE_ADDED deviceId=0x%x deviceType=2 userId=0x0(0)\n", W.ds4_id);
         W.returns++;
@@ -238,8 +306,8 @@ static int sim_usleep(unsigned us) {
         table();
     }
     /* A pad without its DS4 may not go on pressing anything: 15 ms until the
-     * system says so, and then a few ticks. */
-    if (W.pad && !W.ds4_on && W.last.buttons && ms() > W.lost_at + 35) W.stuck++;
+     * system says so, and then a few ticks. Half a second when it says nothing. */
+    if (W.pad && !W.ds4_on && W.last.buttons && ms() > W.lost_at + (is("quiet-removal") ? 510 : 35)) W.stuck++;
     if (W.us > 3600ull * 1000000) { printf("never ended\n"); exit(3); }
     return 0;
 }
@@ -296,7 +364,6 @@ static int32_t bind_device(uint64_t id, int32_t user) {
 static void *sim_dlopen(const char *name, int mode) { (void)name; (void)mode; return &W; }
 static void *sim_dlsym(void *library, const char *name) {
     (void)library;
-    if (strstr(name, "Unbind")) return NULL;
     /* Taking the DS4 from the system turns it off. */
     if (strcmp(name, "sceMbusBindDeviceWithUserId")) { W.wrong = 1; return NULL; }
     return (void *)(uintptr_t)bind_device;
@@ -311,7 +378,7 @@ static void *sim_dlsym(void *library, const char *name) {
 
 /* A connection that cannot be opened. */
 static int refuses(void) {
-    return (is("flickers-late") && W.returns == 1) || (is("third-refused") && W.returns == 3);
+    return (is("flickers-late") && W.returns == 1) || (is("second-refused") && W.returns == 2);
 }
 /* The process that the reader runs in. */
 static int32_t own_device_open(uint64_t id, int32_t type, int32_t index, const void *parameter) {
@@ -355,7 +422,8 @@ static int get_lib(pid_t pid, const char *name, uint32_t *library) {
 static intptr_t resolve_sym(pid_t pid, uint32_t library, const char *name) {
     if (library != 66) W.wrong = 1;
     if (pid == getpid()) return (intptr_t)own_device_open;
-    return !strcmp(name, "scePadDeviceOpen") ? 1 : !strcmp(name, "scePadOpen") ? 2 : !strcmp(name, "scePadClose") ? 3 : 0;
+    return !strcmp(name, "scePadDeviceOpen") ? 1 : !strcmp(name, "scePadOpen") ? 2 : !strcmp(name, "scePadClose") ? 3 :
+        !strcmp(name, "scePadGetDeviceId") ? 4 : 0;
 }
 static intptr_t kernel_dynlib_fini_addr(pid_t pid, uint32_t library) { (void)pid; (void)library; return is("no-fini") ? 0 : TRAP; }
 static intptr_t kernel_dynlib_init_addr(pid_t pid, uint32_t library) { (void)pid; (void)library; return TRAP; }
@@ -371,7 +439,7 @@ static int remote_find(int32_t handle) {
 static int32_t remote_open(uint32_t id) {
     for (int i = 0; i < 8; i++) if (!W.slot[i].handle) {
         W.slot[i].handle = id ? 0x5000000 + (++W.opened << 8) : USER_HANDLE;
-        W.slot[i].id = id;
+        W.slot[i].id = id; W.slot[i].dead = 0;
         return W.slot[i].handle;
     }
     W.wrong = 1;
@@ -384,10 +452,23 @@ static void remote_close(int32_t handle) {
 static int64_t pt_call(pid_t pid, intptr_t fn, intptr_t trap, uint64_t a, uint64_t b, uint64_t c,
                        uint64_t d, uint64_t e, uint64_t f) {
     system_call();
-    if (pid != 50 || !W.attached || trap != TRAP || W.trap != 0xcc || b || c || d || e || f) W.wrong = 1;
-    if (fn == 3) { remote_close((int32_t)a); return 0; }
+    if (pid != 50 || !W.attached || trap != TRAP || W.trap != 0xcc || (b && fn != 4) || c || d || e || f) W.wrong = 1;
+    if (fn == 3) {
+        remote_close((int32_t)a);
+        if (is("close-ends-both") && (int32_t)a == USER_HANDLE && W.pad && !W.broken++)
+            W.slot[remote_find(W.remote.input.pad_handle)].dead = 1;
+        return 0;
+    }
+    if (fn == 4) {
+        if (remote_find((int32_t)a) < 0 || b != ARGS + offsetof(RemotePadReaderTransport, discovery.pending_device) ||
+            !W.remote.discovery.disabled) W.wrong = 1;
+        W.remote.discovery.pending_device = first_is_virtual() ? VPAD : (int32_t)W.ds4_id;
+        return 0;
+    }
     if (fn == 2) {
         if (a != USER || remote_find(USER_HANDLE) >= 0) W.wrong = 1;
+        if (is("open-refused") && W.remote.discovery.disabled) return 0x80920004;
+        if (is("open-gives-the-same") && !first_is_virtual()) return W.remote.input.pad_handle;
         return remote_open(0);
     }
     W.id_attempts++;
@@ -399,12 +480,12 @@ static int64_t pt_call(pid_t pid, intptr_t fn, intptr_t trap, uint64_t a, uint64
 uint64_t kernel_get_ucred_authid(pid_t pid) { (void)pid; return 7; }
 int kernel_get_ucred_caps(pid_t pid, uint8_t *caps) { (void)pid; memset(caps, 1, 16); return 0; }
 int kernel_set_ucred_authid(pid_t pid, uint64_t id) { (void)pid; W.elevated = id != 7; return 0; }
-int kernel_set_ucred_caps(pid_t pid, const uint8_t *caps) { (void)pid; (void)caps; return 0; }
+int kernel_set_ucred_caps(pid_t pid, const uint8_t *caps) { (void)pid; W.caps = caps[0] != 1; return 0; }
 uint32_t kernel_get_fw_version(void) { return 0x13600000; }
 
 int sceKernelOpenEventFlag(intptr_t *flag, const char *name) {
     if (is("no-flags")) return (int)0x80020002;
-    *flag = strstr(name, "AppFocus") ? 1 : 2;
+    *flag = strstr(name, "AppFocus") ? 1 : strstr(name, "PowerControl") ? 2 : strstr(name, "MgrInfo") ? 3 : 4;
     return 0;
 }
 int sceKernelCloseEventFlag(intptr_t flag) { (void)flag; return 0; }
@@ -416,6 +497,11 @@ int sceKernelPollEventFlag(intptr_t flag, uint64_t bits, unsigned int mode, uint
         *out = 0x100000000ull | (W.game_to_front && ms() >= W.game_to_front && !W.home_from ? GAME : SHELL);
         return 0;
     }
+    if (flag > 2) {
+        int down = W.announce_at && ms() >= W.announce_at && is("shutdown") == (flag == 4);
+        *out = flag == 3 ? (down ? 0x7000012cull : 0x700000c8ull) : (down ? 0x200000ull : 0x40ull);
+        return 0;
+    }
     if (!overlay()) return (int)0x80020010;
     *out = 0x04000000;
     return 0;
@@ -423,12 +509,13 @@ int sceKernelPollEventFlag(intptr_t flag, uint64_t bits, unsigned int mode, uint
 int wireless_ds4_game_bridge_find_target(pid_t *pid) {
     system_call();
     if (!W.game_from || ms() < W.game_from) return -2;
-    if (ms() < W.game_from + 1500) { *pid = 90; return -4; }
-    *pid = 90;
+    *pid = 90 + W.games;
+    if (ms() < W.game_from + 1500) return -4;
     return is("ps4-game") ? POORDS4_GAME_BRIDGE_NATIVE_PS4 : 1;
 }
 int sceKernelGetAppInfo(pid_t pid, GameBridgeAppInfo *info) {
-    if (pid != 90) W.wrong = 1;
+    if (pid != 90 + W.games) W.wrong = 1;
+    W.game_virtual = first_is_virtual();
     info->app_id = GAME; strcpy(info->title_id, "PPSA00000");
     return 0;
 }
@@ -470,13 +557,15 @@ static uint32_t player(void) {
     uint32_t buttons = 0;
     if (W.looking && W.button_from && ms() >= W.button_from) {
         /* Answers what there is to see when the button goes down. */
-        int yes = W.looking == 1 ? W.beside_game != 0 : W.game_got != 0;
+        int yes = W.looking == 1 ? W.game_got != 0 : W.bt.felt != W.seen_felt;
+        W.seen_felt = W.bt.felt;
         W.looking = 0;
         W.button = (W.button & ~6u) | (yes ? 2 : 4);
     }
     if (between(W.button_from, W.button_to)) buttons |= W.button;
     if (ms() < W.tail_to) buttons |= W.tail;
     if (ms() < W.press_to) buttons |= CROSS;
+    if (between(W.cross_from, W.cross_to) && ms() / 150 % 2) buttons |= CROSS;
     /* Starts the game with Cross and holds it for too long. */
     if (W.game_to_front && between(W.game_from - 300, W.game_to_front + 400)) buttons |= CROSS;
     else if (W.game_to_front && ms() > W.game_to_front + 1000 && ms() < W.play_until && ms() / 500 % 2) buttons |= CROSS;
@@ -507,32 +596,20 @@ int wireless_ds4_remote_reader_read(pid_t pid, intptr_t args, void *out, uint32_
     ScePadData pad;
     int i = remote_find(W.remote.input.pad_handle);
     if (pid != 50 || args != ARGS || i < 0 || W.attached) { W.wrong = 1; return -1; }
-    if (sample(W.slot[i].id, &pad) != 0) return -1;
+    if (W.slot[i].dead || sample(W.slot[i].id, &pad) != 0) return -1;
     if (W.slot[i].id && !W.remote.discovery.disabled) W.wrong = 1;
     memcpy(out, &pad, n);
     *sequence = (uint32_t)(W.us / 8333) * 2 + 2;
     return 0;
 }
-int32_t scePadOpen(int32_t user, int32_t type, int32_t index, const void *parameter) {
-    if (user != USER || type || index || parameter || W.own_user) W.wrong = 1;
-    if (is("open-refused")) return (int32_t)0x80920004;
-    W.own_user = 1;
-    return OWN_USER;
-}
 int32_t scePadClose(int32_t handle) {
-    if (handle == OWN_USER && W.own_user) W.own_user = 0;
-    else if (handle == OWN_ID && W.own_id) W.own_id = 0;
+    if (handle == OWN_ID && W.own_id) W.own_id = 0;
     else W.wrong = 1;
     return 0;
 }
 int32_t scePadReadState(int32_t handle, void *out) {
-    if (handle == OWN_USER ? !W.own_user : handle != OWN_ID || !W.own_id) W.wrong = 1;
-    return sample(handle == OWN_ID ? W.own_id : 0, out);
-}
-int32_t scePadGetDeviceId(int32_t handle, int32_t *id) {
-    if (handle != OWN_USER || !W.own_user) W.wrong = 1;
-    *id = first_is_virtual() ? VPAD : (int32_t)W.ds4_id;
-    return 0;
+    if (handle != OWN_ID || !W.own_id) W.wrong = 1;
+    return sample(W.own_id, out);
 }
 
 int32_t sceUserServiceInitialize(void *p) { (void)p; return 0; }
@@ -545,11 +622,11 @@ int32_t scePadSetProcessPrivilege(int32_t p) { (void)p; return 0; }
 int32_t scePadVirtualDeviceInsertData(int32_t handle, const void *data) {
     const ScePadData *pad = data;
     system_call();
-    if (handle != VPAD || !W.pad) W.wrong = 1;
+    if (handle != VPAD || !W.pad || !W.elevated) W.wrong = 1;
     if (is("insert-fails")) return (int32_t)0x80920023;
     if (pad->buttons && W.ds4_on) {
         if (!in_front()) W.beside_game++;
-        else { W.game_presses++; W.game_got += (unsigned)first_is_virtual(); }
+        else { W.game_presses++; W.game_got += (unsigned)game_takes(); }
         if (ms() < W.game_to_front + 400) W.early_cross++;
     }
     W.last = *pad;
@@ -567,9 +644,15 @@ int32_t scePadVirtualDeviceDeleteDevice(int32_t handle) {
 }
 int32_t scePadVirtualDeviceGetRemoteSetting(int32_t handle, void *out) {
     uint8_t *setting = out;
-    (void)handle;
-    setting[3] = in_front() && ms() % 2000 < 300 ? 200 : 0;
-    setting[4] = in_front() && ms() % 2000 < 100 ? 90 : 0;
+    int on = in_front() && game_takes() && W.vibrates_from && ms() >= W.vibrates_from;
+    if (handle != VPAD || !W.pad || !W.elevated) W.wrong = 1;
+    /* Once it was read as on, it cannot be read any more. */
+    if (is("setting-breaks") && W.bt.large) W.broken = 1;
+    if (W.broken && is("setting-breaks")) return (int32_t)0x80920023;
+    setting[3] = on && ms() % 2000 < 900 ? 200 : 0;
+    setting[4] = on && ms() % 2000 < 100 ? 90 : 0;
+    /* Left over from the game. */
+    if (is("keeps-vibrating") && !in_front()) setting[3] = 255;
     return 0;
 }
 
@@ -583,22 +666,30 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
     W.muted_question = strstr(text, "Hold L3 for yes") != NULL;
     /* An answer is often held for longer than needed. */
     if (between(W.button_from, W.button_to)) { W.tail = W.button; W.tail_to = W.button_to; }
-    W.playing = strstr(text, "start a PS5 game") != NULL;
+    W.playing = strstr(text, "hold L3 and R3 together") != NULL;
     if (W.muted_question) {
+        int again = strstr(text, "Does it react") && W.looking == 1;
         W.questions++;
-        W.button = strstr(text, "count twice") || strstr(text, "does not work") ? 4 : 2;
-        if (strstr(text, "still react") && is("home-dead")) W.button = 4;
-        W.looking = strstr(text, "react now") ? 1 : strstr(text, "game react") || strstr(text, "Does it react") ? 2 : 0;
-        if (strstr(text, "Does it react") && is("drops-after-return") && !W.dropped) {
+        W.button = 2;
+        W.looking = strstr(text, "Does it react") ? 1 : strstr(text, "did the DS4 vibrate") ? 2 : 0;
+        W.home_from = 0;
+        W.button_from = ms() + 1000;
+        if (W.looking == 1) {
+            if (!again) { W.game_got = 0; W.tries++; }
+            /* Answers before the first press. */
+            W.cross_from = is("hasty-player") && W.tries == 1 ? 0 : ms() + 1000; W.cross_to = ms() + 2500;
+            W.button_from = ms() + 3000;
+        }
+        if (W.looking == 1 && W.tries == 4 && is("drops-at-question") && !W.dropped) {
             W.dropped = 1;
             W.off_at = W.press_to = ms() + 500; W.on_at = W.off_at + 5000;
         }
-        if (is("lost-for-good")) { W.off_at = ms() + 500; W.button_from = W.button_to = 0; }
-        W.home_from = 0;
+        if (is("lost-for-good")) { W.off_at = ms() + 500; W.button_from = 0; }
         W.button |= 0x80000000;     /* reports are flagged while the system is in front */
-        W.button_from = is("silent-player") ? 0 : ms() + 1000;
-        W.button_to = is("silent-player") ? 0 : ms() + 2200;
-    } else if (strstr(text, "start a PS5 game")) {
+        if (is("silent-player")) W.button_from = 0;
+        W.button_to = W.button_from ? W.button_from + 1200 : 0;
+    } else if (strstr(text, "start a PS5 game") || strstr(text, "start it again")) {
+        W.games++;
         W.game_from = ms() + 5000; W.game_to_front = ms() + 7000; W.play_until = ms() + 30000;
         W.button = 6; W.button_from = ms() + 32000; W.button_to = ms() + 36000;
         if (is("overlay")) { W.overlay_from = ms() + 15000; W.overlay_to = ms() + 18000; }
@@ -606,13 +697,64 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
         if (is("drops-in-game")) { W.off_at = (ms() + 15000) / 1000 * 1000 + 800; W.on_at = W.off_at + 6000; }
         if (is("rest-mode")) W.slept = 1;
         if (is("stop-file")) W.stop_at = (ms() + 15000) / 1000 * 1000 + 600;
+    } else if (strstr(text, "game vibrates") || strstr(text, "it should vibrate")) {
+        if (!is("never-vibrates") && (!is("vibrates-late") || strstr(text, "it should vibrate"))) W.vibrates_from = ms() + 4000;
+        W.home_from = 0;
+        W.play_until = ms() + 20000;
+        W.button = 6; W.button_from = ms() + 22000; W.button_to = ms() + 26000;
+        W.seen_felt = W.bt.felt;
+        if (is("overlay")) { W.overlay_from = ms() + 10000; W.overlay_to = ms() + 13000; }
+        /* While both motors are on. */
+        if (is("drops-vibrating")) { W.off_at = (ms() + 10000) / 2000 * 2000 + 50; W.on_at = W.off_at + 6000; }
+        if (is("naps")) W.sleep_at = ms() + 10000;
+        if (is("announced")) {
+            W.announce_at = (ms() + 10000) / 2000 * 2000 + 50;
+            W.sleep_at = W.announce_at + (is("sleeps-fast") ? 200 : 2500);
+        }
+    } else if (strstr(text, "now the vibration")) {
+        W.press_to = ms() + 2500;
     } else if (strstr(text, "turn the DS4 off")) {
-        int first = W.off_requests++ == 0;
-        W.home_from = 0; W.off_at = ms() + 9000;
-        W.on_at = is(first ? "stays-off-first" : "stays-off-later") ? 0 : W.off_at + (is("back-at-once") ? 10 : 6000);
+        W.off_at = ms() + 9000;
+        W.on_at = is("stays-off") ? 0 : W.off_at + (is("back-at-once") ? 10 : 6000);
         if (is("keeps-it-on")) W.off_at = W.on_at = 0;
     }
     return 0;
+}
+'''
+
+# Stands in for ds4_bt_writer.h, which has its own check in the rumble branch.
+WRITER = r'''
+static int ds4_bt_writer_start(void) {
+    if (W.bt.started) W.wrong = 1;
+    if (is("bt-no-thread")) return 0;
+    W.bt.started = 1; W.bt.started_at = ms();
+    return 1;
+}
+static void ds4_bt_writer_tick(void) {
+    while (W.bt.out != W.bt.in) {
+        unsigned i = W.bt.out++ % 8;
+        poords4_log("[PoorDS4] DS4 RUMBLE %s\n", W.bt.line[i]);
+        if (W.bt.screen[i]) game_bridge_notify(W.bt.screen[i]);
+    }
+}
+static void ds4_bt_writer_pad(uint32_t connection) {
+    if (!connection) W.bt.zero_at = ms();
+    if (!W.bt.started || (connection && connection != W.ds4_id && connection != W.lost_id)) W.wrong = 1;
+    if (connection && connection != W.bt.pad && !W.bt.opened) W.bt.open_at = ms() + BTW_JOIN_MS + 8;
+    W.bt.pad = connection;
+}
+static void ds4_bt_writer_silent(int silent) { W.bt.silent = silent; }
+static void ds4_bt_writer_input(int known, int changed) { (void)changed; if (!known) W.wrong = 1; }
+static void ds4_bt_writer_feed(uint8_t large, uint8_t small) { W.bt.large = large; W.bt.small = small; }
+static void ds4_bt_writer_quit(void) { if (!W.bt.quit) W.bt.quit_at = ms(); W.bt.quit = 1; }
+static void ds4_bt_writer_stop(void) {
+    if (!W.bt.started) return;
+    ds4_bt_writer_quit();
+    /* A console that woke up wants the chip closed at once. */
+    if (W.wake_at && W.bt.opened && W.bt.quit_at > W.wake_at + 100) W.wrong = 1;
+    while (ms() < W.bt.quit_at + 400) usleep(5000);
+    ds4_bt_writer_tick();
+    W.bt.stopped = 1;
 }
 '''
 
@@ -639,9 +781,11 @@ int main(int argc, char **argv) {
     }
     probe_main();
     printf("WORLD pad=%d added=%d deleted=%d reader=%d elevated=%d wrong=%d leaked=%x early=%d second=%d "
-           "stuck=%u early_cross=%u beside_game=%u game_presses=%u questions=%d seconds=%llu\n",
-           W.pad, W.added, W.deleted, W.reader, W.elevated, W.wrong || W.own_user || W.own_id || W.attached, W.leaked, W.early_calls, W.second_reader,
-           W.stuck, W.early_cross, W.beside_game, W.game_presses, W.questions, (unsigned long long)(ms() / 1000));
+           "stuck=%u early_cross=%u beside_game=%u game_presses=%u questions=%d seconds=%llu games=%d "
+           "bt_left=%d bt_plain=%d bt_unsafe=%u bt_felt=%u bt_large=%u bt_small=%u slept=%d\n",
+           W.pad, W.added, W.deleted, W.reader, W.elevated, W.wrong || W.caps || W.own_id || W.attached, W.leaked, W.early_calls, W.second_reader,
+           W.stuck, W.early_cross, W.beside_game, W.game_presses, W.questions, (unsigned long long)(ms() / 1000), W.games,
+           W.bt.started && !W.bt.stopped, W.bt.plain, W.bt.unsafe, W.bt.felt, W.bt.top_large, W.bt.top_small, W.wake_at != 0);
     return 0;
 }
 '''
@@ -656,12 +800,14 @@ class VirtualPadProbe(unittest.TestCase):
         (root / "ps5").mkdir()
         (root / "ps5" / "payload.h").write_text("#pragma once\nvoid payload_exit(int code);\n")
         (root / "world.c").write_text(WORLD)
+        (root / "writer.h").write_text(WRITER)
         (root / "harness.c").write_text(HARNESS)
         (root / "decisions.c").write_text(DECISIONS)
         for name in ("harness", "decisions"):
             subprocess.run(
                 [CC, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                  "-fno-sanitize-recover=all", "-Wno-unused-function", '-DVPAD_PROBE_READER="world.c"',
+                 '-DVPAD_PROBE_WRITER="writer.h"',
                  f'-DPOORDS4_DATA_DIR="{cls.data}"', "-I", str(root), "-I", str(PAYLOAD),
                  str(root / (name + ".c")), "-o", str(root / name)], check=True)
 
@@ -681,7 +827,8 @@ class VirtualPadProbe(unittest.TestCase):
         world = dict(re.findall(r"(\w+)=(\w+)", run.stdout[run.stdout.index("WORLD"):]))
         # Whatever happened, nothing may be left behind on the console.
         expected = {"pad": str(pad_left), "reader": "0", "elevated": "0", "wrong": "0", "leaked": "0",
-                    "early": "0", "second": "0", "stuck": "0", "early_cross": "0", "beside_game": "0"}
+                    "early": "0", "second": "0", "stuck": "0", "early_cross": "0", "beside_game": "0",
+                    "bt_left": "0", "bt_unsafe": "0"}
         if beside_game is None:
             del expected["beside_game"], expected["early_cross"]
         self.assertEqual({key: world[key] for key in expected}, expected, text[-3000:])
@@ -696,42 +843,74 @@ class VirtualPadProbe(unittest.TestCase):
         results, world, text, screen = self.play("plain")
         self.assertEqual({key: results.get(key) for key in (
             "reader_before", "by_id", "reader_by_id", "add", "bind", "loop_both", "user_screen_requests",
-            "first_both", "rebind", "first_rebound", "return_pad_first", "loop_pad_first", "first_pad_first",
-            "home_reacts", "game_seen", "first_played", "game_reacts", "game_double_input", "ds4_message",
-            "return_reconnect", "first_reconnect", "game_reacts_again", "virtual_pad_removed", "finished")}, {
+            "play_start", "first_added", "game_reacts_added", "rebind", "first_rebound", "game_reacts_rebound",
+            "return_returned", "loop_returned", "first_returned", "game_reacts_returned", "needed", "rumble",
+            "rumble_test_felt", "game_rumble_felt", "reader_rumble", "virtual_pad_removed", "finished")}, {
             "reader_before": "ok", "by_id": "reader", "reader_by_id": "ok", "add": "ok", "bind": "ok",
-            "loop_both": "no", "user_screen_requests": "0", "first_both": "ds4", "rebind": "ok",
-            "first_rebound": "ds4", "return_pad_first": "yes", "loop_pad_first": "no", "first_pad_first": "virtual",
-            "home_reacts": "yes", "game_seen": "yes", "first_played": "virtual", "game_reacts": "yes",
-            "game_double_input": "no", "ds4_message": "no", "return_reconnect": "yes", "first_reconnect": "virtual",
-            "game_reacts_again": "yes", "virtual_pad_removed": "yes", "finished": "yes"})
-        self.assertIn("byte3_peak=200 byte4_peak=90", text)
-        self.assertRegex(text, r"table_added=seen devices=2 ds4=1 virtual_listed=1 virtual_user=0x1c15c72f")
+            "loop_both": "no", "user_screen_requests": "0", "play_start": "game", "first_added": "ds4",
+            "game_reacts_added": "no", "rebind": "ok", "first_rebound": "ds4", "game_reacts_rebound": "no",
+            "return_returned": "yes", "loop_returned": "no", "first_returned": "virtual",
+            "game_reacts_returned": "yes", "needed": "returned", "rumble": "ready", "rumble_test_felt": "yes",
+            "game_rumble_felt": "yes", "reader_rumble": "ok", "virtual_pad_removed": "yes", "finished": "yes"})
+        self.assertRegex(text, r"motors_rumble=\d+ peaks=200/90")
+        self.assertRegex(text, r"table_returned=seen devices=2 ds4=1 virtual_listed=1 virtual_user=0x1c15c72f")
         self.assertRegex(text, r"by_id=reader id=0x90300")
-        self.assertRegex(text, r"unbind_user=0 unbind=0")
-        # The virtual pad stays when the DS4 goes off.
-        self.assertEqual((world["added"], world["deleted"]), ("1", "1"))
-        self.assertGreater(int(world["game_presses"]), 500)
+        # A no with presses in the game is a real one.
+        self.assertGreater(int(results["presses_added"]), 20)
+        # The virtual pad stays when the DS4 goes off, and the game stays open.
+        self.assertEqual((world["added"], world["deleted"], world["games"]), ("1", "1", "1"))
+        self.assertEqual((world["bt_plain"], world["bt_large"], world["bt_small"]), ("1", "200", "90"))
+        self.assertNotIn("has not sent any vibration", screen)
         self.assertIn("test complete, thank you", screen)
 
-    def test_ways_to_be_first(self):
-        # Assigning the DS4 again is enough: nobody has to turn it off for that.
+    def test_which_step_is_needed(self):
+        # The first one that works is the last one tried.
+        results, _, _, screen = self.play("new-one-first")
+        self.assertEqual((results["needed"], results["first_added"], results["finished"]), ("added", "virtual", "yes"))
+        self.assertNotIn("rebind", results)
+        self.assertNotIn("turn the DS4 off", screen)
         results, _, _, screen = self.play("rebind-flips")
-        self.assertEqual((results["first_rebound"], results["game_reacts"], results["finished"]),
-                         ("virtual", "yes", "yes"))
-        self.assertNotIn("return_pad_first", results)
-        self.assertLess(screen.index("start a PS5 game"), screen.index("turn the DS4 off"))
-        results, _, _, _ = self.play("rebind-refused")
-        self.assertEqual((results["rebind"], results["game_reacts"]), ("failed", "yes"))
-        # This process cannot tell: the game still gets its chance.
-        results, _, _, _ = self.play("open-refused")
-        self.assertEqual((results["first_pad_first"], results["game_reacts"]), ("unknown", "yes"))
-        # Nothing helps: that is a result as well, and the player is done.
-        results, _, _, screen = self.play("ds4-always-first")
-        self.assertEqual((results["first_pad_first"], results["game_reacts"], results["finished"]),
-                         ("ds4", "no", "yes"))
-        self.assertNotIn("return_reconnect", results)
+        self.assertEqual((results["needed"], results["first_rebound"], results["rumble"], results["finished"]),
+                         ("rebound", "virtual", "ready", "yes"))
+        self.assertNotIn("turn the DS4 off", screen)
+        # A game that looks for its pad only when it starts.
+        results, world, _, _ = self.play("looks-once")
+        self.assertEqual((results["game_reacts_returned"], results["needed"], world["games"]), ("no", "restarted", "2"))
+        self.assertEqual((results["game_rumble_felt"], results["finished"]), ("yes", "yes"))
+        # Nothing helps: that is a result as well, and the chip is left alone.
+        results, _, text, screen = self.play("ds4-always-first")
+        self.assertEqual((results["needed"], results["first_restarted"], results["finished"]),
+                         ("none-worked", "ds4", "yes"))
+        self.assertNotIn("DS4 RUMBLE", text)
         self.assertEqual(screen.count("turn the DS4 off"), 1)
+        results, _, _, _ = self.play("rebind-refused")
+        self.assertEqual((results["rebind"], results["needed"]), ("failed", "returned"))
+        results, _, _, _ = self.play("keeps-it-on")
+        self.assertEqual((results["return_returned"], results["needed"], results["finished"]),
+                         ("not-tested", "none-worked", "yes"))
+        self.assertNotIn("game_reacts_returned", results)
+
+    def test_a_no_without_a_press_is_asked_again(self):
+        results, _, text, screen = self.play("hasty-player new-one-first")
+        self.assertEqual(text.count("RESULT game_reacts_added="), 2)
+        self.assertIn("presses_added=0", text)
+        self.assertIn("The question comes again", screen)
+        self.assertEqual((results["game_reacts_added"], results["needed"]), ("yes", "added"))
+        # Not without end.
+        _, _, text, _ = self.play("ps4-game")
+        self.assertEqual(text.count("RESULT game_reacts_added="), 2)
+
+    def test_first_pad(self):
+        # The console may refuse it, or give out the handle that the reader has.
+        results, _, _, _ = self.play("open-refused")
+        self.assertEqual((results["first_added"], results["needed"]), ("unknown", "returned"))
+        results, _, text, _ = self.play("open-gives-the-same")
+        self.assertEqual((results["first_added"], results["needed"], results["finished"]), ("ds4", "returned", "yes"))
+        self.assertNotIn("went quiet", text)
+        # Closing it may end the other handle. Then the DS4 is opened again.
+        results, _, text, _ = self.play("close-ends-both")
+        self.assertIn("the reader went quiet after that", text)
+        self.assertEqual((results["needed"], results["finished"]), ("returned", "yes"))
 
     def test_reading_by_id(self):
         results, _, text, _ = self.play("one-handle")
@@ -740,12 +919,15 @@ class VirtualPadProbe(unittest.TestCase):
         results, _, _, _ = self.play("no-fini")
         self.assertEqual((results["by_id"], results["finished"]), ("reader", "yes"))
         results, _, text, _ = self.play("id-late")
-        self.assertEqual((results["return_pad_first"], results["finished"]), ("yes", "yes"))
+        self.assertEqual((results["return_returned"], results["finished"]), ("yes", "yes"))
         self.assertIn("by_id=reader id=0x90300", text)
+        # The process had the user's pad open itself, and keeps it.
         results, _, _, _ = self.play("not-the-owner")
-        self.assertEqual((results["by_id"], results["finished"]), ("reader", "yes"))
+        self.assertEqual((results["by_id"], results["first_added"], results["first_returned"], results["finished"]),
+                         ("reader", "ds4", "virtual", "yes"))
         results, _, _, _ = self.play("reader-refused")
-        self.assertEqual((results["by_id"], results["game_reacts_again"], results["finished"]), ("own", "yes", "yes"))
+        self.assertEqual((results["by_id"], results["first_added"], results["needed"], results["finished"]),
+                         ("own", "unknown", "returned", "yes"))
         # Without that there is no use in a second pad.
         for scenario in ("id-refused", "ds4-nameless"):
             with self.subTest(scenario):
@@ -753,55 +935,81 @@ class VirtualPadProbe(unittest.TestCase):
                 self.assertEqual((world["added"], results["finished"]), ("0", "early"))
                 self.assertIn("No virtual controller was added", screen)
 
-    def test_home_screen_that_needs_the_virtual_pad(self):
-        results, world, _, _ = self.play("home-dead keeps-it-on", beside_game=None)
-        self.assertEqual((results["home_reacts"], results["finished"]), ("no", "yes"))
-        self.assertGreater(int(world["beside_game"]), 0)
-
     def test_only_a_ps5_game_in_front_gets_input(self):
-        # play() also checks that nothing was pressed beside the game.
+        # play() also checks that nothing was pressed or vibrated beside the game.
         _, world, text, _ = self.play("overlay")
         self.assertIn("in front=0 focus=0x60000042 overlay=1", text)
         self.assertGreater(int(world["game_presses"]), 500)
         results, world, _, _ = self.play("ps4-game")
-        self.assertEqual((results["game_seen"], results["game_reacts"], world["game_presses"]), ("no", "no", "0"))
+        self.assertEqual((results["play_start"], results["needed"], world["game_presses"]),
+                         ("no-game", "none-worked", "0"))
+
+    def test_vibration(self):
+        results, world, text, _ = self.play("rebind-flips keeps-vibrating overlay")
+        self.assertEqual((results["game_rumble_felt"], world["bt_plain"]), ("yes", "1"))
+        self.assertRegex(text, r"motors_rumble=\d+ peaks=200/90")
+        # A game that sends nothing gets one more chance.
+        results, _, _, screen = self.play("rebind-flips vibrates-late")
+        self.assertEqual((results["game_rumble_felt"], results["finished"]), ("yes", "yes"))
+        self.assertIn("has not sent any vibration yet", screen)
+        results, _, _, screen = self.play("rebind-flips never-vibrates")
+        self.assertEqual((results["motors_rumble"], results["game_rumble_felt"], results["finished"]), ("0", "no", "yes"))
+        self.assertEqual(screen.count("has not sent any vibration yet"), 1)
+        # What cannot be read any more must not go on turning.
+        _, world, _, _ = self.play("rebind-flips setting-breaks")
+        self.assertLess(int(world["bt_felt"]), 20)
+        for scenario, result in (("bt-no-thread", "not-started"), ("bt-no-chip", "stopped"), ("bt-no-pad", "not-ready"),
+                                 ("bt-drop", "stopped")):
+            with self.subTest(scenario):
+                results, world, _, screen = self.play("rebind-flips " + scenario)
+                self.assertEqual((results["rumble"], results["finished"]), (result, "yes"))
+                self.assertIn("could not be started", screen)
+                self.assertNotIn("rumble_test_felt", results)
+
+    def test_ds4_drops_while_it_vibrates(self):
+        # play() checks that nothing is written to it while it is off.
+        for scenario in ("drops-vibrating", "drops-vibrating quiet-removal", "drops-vibrating same-id"):
+            with self.subTest(scenario):
+                results, world, _, _ = self.play("rebind-flips " + scenario)
+                self.assertEqual((results["return_play"], results["game_rumble_felt"], results["finished"]),
+                                 ("yes", "yes", "yes"))
+                self.assertEqual((world["added"], world["deleted"]), ("1", "1"))
 
     def test_ds4_drops_during_the_game(self):
         for scenario in ("drops-in-game", "drops-in-game same-id"):
             with self.subTest(scenario):
                 results, world, text, _ = self.play(scenario)
-                self.assertEqual((results["return_play"], results["return_reconnect"]), ("yes", "yes"))
+                self.assertEqual((results["return_play"], results["needed"]), ("yes", "added"))
                 self.assertEqual((world["added"], world["deleted"]), ("1", "1"))
                 self.assertIn("reported=1", text)
                 self.assertEqual(results["finished"], "yes")
 
     def test_reconnection(self):
         results, world, _, _ = self.play("back-at-once")
-        self.assertEqual((results["return_reconnect"], results["finished"]), ("yes", "yes"))
+        self.assertEqual((results["return_returned"], results["finished"]), ("yes", "yes"))
         # Once more, while a button is held and the probe only waits.
-        results, world, _, _ = self.play("drops-after-return")
-        self.assertEqual((results["return_question"], results["game_reacts_again"]), ("yes", "yes"))
+        results, world, _, _ = self.play("looks-once drops-at-question")
+        self.assertEqual((results["return_question"], results["needed"]), ("yes", "restarted"))
         self.assertEqual((results["finished"], world["added"]), ("yes", "1"))
+        # Without a line that it went off, after two lines that it came.
+        results, _, _, _ = self.play("looks-once drops-at-question quiet-removal")
+        self.assertEqual((results["return_question"], results["needed"], results["finished"]),
+                         ("yes", "restarted", "yes"))
         # Back and off again before it could be read, and off without a line.
         for scenario in ("flickers-at-once", "flickers-late", "quiet-removal"):
             with self.subTest(scenario):
                 results, _, _, _ = self.play(scenario)
-                self.assertEqual((results["return_pad_first"], results.get("return_reconnect"), results["finished"]),
-                                 ("yes", "yes", "yes"))
+                self.assertEqual((results["return_returned"], results["needed"], results["finished"]),
+                                 ("yes", "returned", "yes"))
         # A question without the DS4 leads nowhere.
-        results, _, _, _ = self.play("drops-after-return third-refused")
-        self.assertEqual((results["game_reacts_again"], results["finished"]), ("lost", "early"))
-        results, _, _, _ = self.play("keeps-it-on")
-        self.assertEqual((results["return_pad_first"], results["game_reacts"], results["finished"]),
-                         ("not-tested", "no", "yes"))
+        results, _, _, _ = self.play("looks-once drops-at-question second-refused")
+        self.assertEqual((results["game_reacts_restarted"], results["finished"]), ("lost", "early"))
         results, world, _, _ = self.play("lost-for-good")
-        self.assertEqual((results["home_reacts"], results["finished"]), ("lost", "early"))
+        self.assertEqual((results["game_reacts_added"], results["finished"]), ("lost", "early"))
         self.assertLess(int(world["seconds"]), 180)
-        for scenario, key in (("stays-off-first", "return_pad_first"), ("stays-off-later", "return_reconnect")):
-            with self.subTest(scenario):
-                results, _, _, screen = self.play(scenario)
-                self.assertEqual((results[key], results["finished"]), ("no", "early"))
-                self.assertIn("stopped early", screen)
+        results, _, _, screen = self.play("stays-off")
+        self.assertEqual((results["return_returned"], results["finished"]), ("no", "early"))
+        self.assertIn("stopped early", screen)
 
     def test_old_log_lines(self):
         # The log starts with an earlier removal of the DS4, under the same id.
@@ -813,9 +1021,12 @@ class VirtualPadProbe(unittest.TestCase):
     def test_user_screens(self):
         results, _, _, _ = self.play("user-screen")
         self.assertEqual(results["user_screen_requests"], "1")
-        _, _, text, _ = self.play("ds4-screen")
+        # Whether the player saw it is asked, but only then.
+        self.assertNotIn("user_screen_seen", results)
+        results, _, text, _ = self.play("ds4-screen")
         self.assertRegex(text, r"who uses pad 0x90300 \(not ours\)")
-        self.assertRegex(text, r"return_pad_first=yes after=\d+ms user_screens=0 other_screens=1")
+        self.assertRegex(text, r"return_returned=yes after=\d+ms user_screens=0 other_screens=1")
+        self.assertEqual((text.count("user_screen_seen=yes"), results["needed"]), (1, "returned"))
 
     def test_assignment(self):
         _, _, text, _ = self.play("bind-late")
@@ -831,15 +1042,30 @@ class VirtualPadProbe(unittest.TestCase):
     def test_without_focus_flags(self):
         # Then a running game counts as being in front, and nothing else does.
         results, world, _, _ = self.play("no-flags", beside_game=None)
-        self.assertEqual((results["home_reacts"], results["game_reacts"]), ("yes", "yes"))
+        self.assertEqual((results["needed"], results["finished"]), ("returned", "yes"))
 
     def test_rest_mode_waits_before_cleanup(self):
         results, world, _, _ = self.play("rest-mode")
         self.assertEqual(results["finished"], "early")
         self.assertEqual(world["deleted"], "1")
+        # With the Bluetooth chip open.
+        results, world, _, _ = self.play("rebind-flips naps")
+        self.assertEqual((results["rumble"], results["finished"], world["slept"]), ("ready", "early", "1"))
         # While the probe sends its own markers.
         results, world, _, _ = self.play("rest-early")
         self.assertEqual((results["finished"], world["deleted"]), ("early", "1"))
+
+    def test_announced_rest_mode_and_shutdown(self):
+        # Everything is given back before the console sleeps.
+        for scenario in ("announced", "announced shutdown"):
+            with self.subTest(scenario):
+                results, world, text, _ = self.play("rebind-flips " + scenario)
+                self.assertEqual((results["finished"], results["virtual_pad_removed"], world["slept"]),
+                                 ("early", "yes", "0"))
+                self.assertIn("rest mode or shutdown begins", text)
+        # It sleeps before that is done: the rest waits until it is awake.
+        results, world, _, _ = self.play("rebind-flips announced sleeps-fast")
+        self.assertEqual((results["virtual_pad_removed"], world["slept"]), ("yes", "1"))
 
     def test_stop_file(self):
         results, _, _, _ = self.play("stop-file")
@@ -847,7 +1073,8 @@ class VirtualPadProbe(unittest.TestCase):
 
     def test_no_answers(self):
         results, _, _, _ = self.play("silent-player")
-        self.assertEqual((results["game_reacts"], results["finished"]), ("none", "yes"))
+        self.assertEqual((results["game_reacts_added"], results["needed"], results["finished"]),
+                         ("none", "none-worked", "yes"))
 
     def test_setup_failures_change_nothing(self):
         for scenario in ("no-klog", "no-ds4", "no-hid", "add-refused"):
