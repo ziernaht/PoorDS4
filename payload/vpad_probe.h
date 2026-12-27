@@ -2,13 +2,12 @@
  * Console-independent decisions of the virtual pad probe (vpad_probe_main.c).
  * The kernel log formats come from public reports: the device table and the
  * login request from AnyController issue 1 (4.00), the DEVICE_ADDED lines
- * from OmniPad CE's tests/test_klog_parse.c. The /dev/hid requests are the
- * ones documented by FGG-XSense and AnyController (include/vpad.h, GPL-3.0),
- * which was tested on 13.60.
+ * from OmniPad CE's tests/test_klog_parse.c, the DEVICE_REMOVED lines from a
+ * run of this probe on 13.60. The /dev/hid request is the one documented by
+ * FGG-XSense and AnyController (include/vpad.h, GPL-3.0).
  */
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +18,7 @@
 #define PROBE_BTN_L3 UINT32_C(0x2)
 #define PROBE_BTN_R3 UINT32_C(0x4)
 #define PROBE_BTN_INTERCEPTED UINT32_C(0x80000000)
-#define PROBE_SUBTYPE_DUALSENSE 22
+#define PROBE_SUBTYPE_DS4 2
 #define PROBE_ANSWER_MS UINT64_C(700)
 #define PROBE_FINISH_MS UINT64_C(3000)
 #define PROBE_MAX_DEVICES 16u
@@ -95,22 +94,6 @@ probe_table_line(ProbeTable *table, const char *line)
     return 1;
 }
 
-/* The one DS4 of this user, or 0. Anything ambiguous is refused: only this
- * device may be taken from the system. */
-static inline uint64_t
-probe_only_ds4(const ProbeTable *table, uint32_t user, uint64_t virtual_id)
-{
-    uint64_t found = 0;
-    if (table->tables == 0 || table->overflow) return 0;
-    for (unsigned i = 0; i < table->count; ++i) {
-        const ProbeDevice *device = &table->device[i];
-        if (device->kind != PROBE_PAD_DS4 || device->user != user) continue;
-        if (found || device->id == virtual_id) return 0;
-        found = device->id;
-    }
-    return found;
-}
-
 static inline const ProbeDevice *
 probe_table_find(const ProbeTable *table, uint64_t id)
 {
@@ -119,15 +102,16 @@ probe_table_find(const ProbeTable *table, uint64_t id)
     return NULL;
 }
 
-/* "SCE_MBUS_EVENT_DEVICE_ADDED [DeviceId:0x5030d][type:1][subType:22]" and
- * "event=DEVICE_ADDED deviceId=0x11030d deviceType=22". Returns the id and
+/* "SCE_MBUS_EVENT_DEVICE_ADDED [DeviceId:0x5030d][type:1][subType:22]",
+ * "SCE_MBUS_EVENT_DEVICE_REMOVED [DeviceId:0x30300][SubType:2][REASON:1]" and
+ * "event=DEVICE_REMOVED deviceId=0x30300 deviceType=2". Returns the id and
  * its type; a line that names no type is not used. */
 static inline uint64_t
-probe_added_device(const char *line, long *type)
+probe_device_event(const char *line, const char *event, long *type)
 {
     static const char *const forms[2][2] = {
-        {"[DeviceId:", "[subType:"}, {" deviceId=", " deviceType="}};
-    if (!strstr(line, "DEVICE_ADDED")) return 0;
+        {"[DeviceId:", "ubType:"}, {" deviceId=", " deviceType="}};
+    if (!strstr(line, event)) return 0;
     for (unsigned i = 0; i < 2; ++i) {
         const char *id_text = strstr(line, forms[i][0]);
         const char *type_text = strstr(line, forms[i][1]);
@@ -141,6 +125,14 @@ probe_added_device(const char *line, long *type)
         if (tail != type_text) return id;
     }
     return 0;
+}
+
+/* Only a PS5 game in front gets input from the virtual pad. Everything else,
+ * the home screen included, already reacts to the DS4 itself. */
+static inline int
+probe_game_front(uint32_t game, uint32_t focus, int overlay)
+{
+    return game != 0 && !overlay && (focus == 0 || focus == game);
 }
 
 /* "uri=psaccounts:login?deviceId=328461&...": the system asks who is using
@@ -230,42 +222,16 @@ probe_frame(ScePadData *out, const ScePadData *in, uint32_t muted, uint64_t now_
 }
 
 /* The pad driver's own interface, below libScePad. */
-#define PROBE_HID_ADD    0xc018482aUL
-#define PROBE_HID_INSERT 0x8018482cUL
-#define PROBE_HID_DELETE 0x80104850UL
+#define PROBE_HID_ADD 0xc018482aUL
 
 typedef struct {
-    uint32_t command;   /* 3 to add, the pad's handle to insert */
+    uint32_t command;   /* 3 */
     uint32_t reserved;
-    void *data;
-    void *out;
-} ProbeHidRequest;
+    void *descriptor;
+    int32_t *id;        /* the same id that MBus uses */
+} ProbeHidAdd;
 
-typedef struct {
-    uint32_t command;   /* 5 */
-    uint32_t reserved;
-    uint32_t handle;
-    uint32_t reserved2;
-} ProbeHidDelete;
-
-/* What the driver reads; not a ScePadData. Touch has no documented place. */
-typedef struct {
-    uint8_t reserved0[0x0c];
-    uint32_t buttons;
-    uint8_t sticks[4];
-    uint8_t triggers[2];
-    uint8_t reserved1;
-    uint8_t active;
-    uint8_t reserved2[0x60];
-    float orientation[4];
-    float motion[4];
-    uint8_t reserved3[8];
-} ProbeHidReport;
-
-_Static_assert(sizeof(ProbeHidRequest) == 24 && sizeof(ProbeHidDelete) == 16, "request ABI");
-_Static_assert(sizeof(ProbeHidReport) == 0xa0 && offsetof(ProbeHidReport, buttons) == 0x0c &&
-               offsetof(ProbeHidReport, active) == 0x17 &&
-               offsetof(ProbeHidReport, orientation) == 0x78, "report ABI");
+_Static_assert(sizeof(ProbeHidAdd) == 24, "request ABI");
 
 static inline void
 probe_hid_descriptor(uint8_t out[168], uint32_t user)
@@ -274,21 +240,6 @@ probe_hid_descriptor(uint8_t out[168], uint32_t user)
     out[0x00] = 3;
     memcpy(out + 0x1c, &user, sizeof(user));
     out[0x20] = 1;
-}
-
-static inline void
-probe_hid_report(ProbeHidReport *out, const ScePadData *pad)
-{
-    memset(out, 0, sizeof(*out));
-    out->buttons = pad->buttons;
-    out->sticks[0] = pad->leftStick.x;
-    out->sticks[1] = pad->leftStick.y;
-    out->sticks[2] = pad->rightStick.x;
-    out->sticks[3] = pad->rightStick.y;
-    out->triggers[0] = pad->analogButtons.l2;
-    out->triggers[1] = pad->analogButtons.r2;
-    out->active = 1;
-    memcpy(out->orientation, &pad->quat, sizeof(out->orientation));
 }
 
 /* PoorDS4's reader logs the system's id of each pad it looks at, next to the
