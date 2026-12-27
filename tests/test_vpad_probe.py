@@ -180,7 +180,7 @@ static struct {
     /* what the player does */
     uint32_t button, tail;
     uint64_t tail_to, press_to, stop_at;
-    int playing, dropped;
+    int playing, starting, dropped;
     uint64_t button_from, button_to, off_at, on_at, wake_at;
     uint64_t game_from, game_to_front, play_until, home_from, overlay_from, overlay_to;
     int muted_question, looking, questions, tries, games, game_virtual, broken;
@@ -202,6 +202,7 @@ static int first_is_virtual(void) {
     if (!W.pad || !W.ds4_on) return W.pad;
     if (is("ds4-always-first")) return 0;
     if (is("new-one-first")) return 1;
+    if (is("second-time") && W.returns < 2) return 0;
     return W.flipped || W.ds4_since > W.added_at;
 }
 /* Whether the game takes the virtual pad. Some look only when they start. */
@@ -269,7 +270,7 @@ static int sim_usleep(unsigned us) {
     }
     if (W.sleep_at && ms() >= W.sleep_at) { W.sleep_at = 0; W.us += 1200ull * 1000000; W.wake_at = ms(); }
     bt_runs();
-    if (W.playing && W.home_from && ms() > W.home_from + 2000) W.home_from = 0;     /* back to the game */
+    if ((W.playing || W.starting) && W.home_from && ms() > W.home_from + 2000) W.home_from = 0;     /* back to the game */
     if (W.off_at && ms() >= W.off_at) {
         W.off_at = 0; W.ds4_on = 0; W.lost_at = ms(); W.lost_id = W.ds4_id;
         W.removed_line_at = ms() + 15;
@@ -662,36 +663,43 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
     (void)a; (void)n; (void)b;
     system_call();
     printf("SCREEN %s\n", text);
-    if (strstr(text, "game found")) return 0;
+    if (strstr(text, "game found") || strstr(text, "DS4 is off") || strstr(text, "ends here")) return 0;
+    /* Reminders. This player has understood it the first time, or not at all. */
+    static char last[300];
+    int reminder = !strcmp(text, last);
+    snprintf(last, sizeof last, "%s", text);
+    if (is("slow-player") && !reminder && !strstr(text, "Hold L3")) return 0;
+    if (is("long-play") && reminder) return 0;
     W.muted_question = strstr(text, "Hold L3 for yes") != NULL;
     /* An answer is often held for longer than needed. */
     if (between(W.button_from, W.button_to)) { W.tail = W.button; W.tail_to = W.button_to; }
     W.playing = strstr(text, "hold L3 and R3 together") != NULL;
+    W.starting = strstr(text, "start a PS5 game now") != NULL;
     if (W.muted_question) {
-        int again = strstr(text, "Does it react") && W.looking == 1;
+        int again = strstr(text, "Does the game react") && W.looking == 1;
         W.questions++;
         W.button = 2;
-        W.looking = strstr(text, "Does it react") ? 1 : strstr(text, "did the DS4 vibrate") ? 2 : 0;
+        W.looking = strstr(text, "Does the game react") ? 1 : strstr(text, "did the DS4 vibrate") ? 2 : 0;
         W.home_from = 0;
         W.button_from = ms() + 1000;
         if (W.looking == 1) {
             if (!again) { W.game_got = 0; W.tries++; }
             /* Answers before the first press. */
-            W.cross_from = is("hasty-player") && W.tries == 1 ? 0 : ms() + 1000; W.cross_to = ms() + 2500;
+            W.cross_from = (is("hasty-player") && W.tries == 1) || is("never-presses") ? 0 : ms() + 1000; W.cross_to = ms() + 2500;
             W.button_from = ms() + 3000;
         }
-        if (W.looking == 1 && W.tries == 4 && is("drops-at-question") && !W.dropped) {
+        if (((W.looking == 1 && is("drops-at-question")) || (W.looking == 2 && is("drops-at-vibration"))) && !W.dropped) {
             W.dropped = 1;
             W.off_at = W.press_to = ms() + 500; W.on_at = W.off_at + 5000;
         }
-        if (is("lost-for-good")) { W.off_at = ms() + 500; W.button_from = 0; }
+        if (is("lost-for-good") || (is("lost-at-vibration") && W.looking == 2)) { W.off_at = ms() + 500; W.button_from = 0; }
         W.button |= 0x80000000;     /* reports are flagged while the system is in front */
         if (is("silent-player")) W.button_from = 0;
         W.button_to = W.button_from ? W.button_from + 1200 : 0;
-    } else if (strstr(text, "start a PS5 game") || strstr(text, "start it again")) {
+    } else if (W.starting) {
+        if (is("no-game")) return 0;
         W.games++;
-        W.game_from = ms() + 5000; W.game_to_front = ms() + 7000; W.play_until = ms() + 30000;
-        W.button = 6; W.button_from = ms() + 32000; W.button_to = ms() + 36000;
+        W.game_from = ms() + 5000; W.game_to_front = ms() + 7000; W.play_until = ms() + 19000;
         if (is("overlay")) { W.overlay_from = ms() + 15000; W.overlay_to = ms() + 18000; }
         /* In the middle of a press. */
         if (is("drops-in-game")) { W.off_at = (ms() + 15000) / 1000 * 1000 + 800; W.on_at = W.off_at + 6000; }
@@ -700,8 +708,8 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
     } else if (strstr(text, "game vibrates") || strstr(text, "it should vibrate")) {
         if (!is("never-vibrates") && (!is("vibrates-late") || strstr(text, "it should vibrate"))) W.vibrates_from = ms() + 4000;
         W.home_from = 0;
-        W.play_until = ms() + 20000;
-        W.button = 6; W.button_from = ms() + 22000; W.button_to = ms() + 26000;
+        W.play_until = ms() + (is("long-play") ? 100000 : 20000);
+        W.button = 6; W.button_from = W.play_until + 2000; W.button_to = W.button_from + 4000;
         W.seen_felt = W.bt.felt;
         if (is("overlay")) { W.overlay_from = ms() + 10000; W.overlay_to = ms() + 13000; }
         /* While both motors are on. */
@@ -714,8 +722,9 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
     } else if (strstr(text, "now the vibration")) {
         W.press_to = ms() + 2500;
     } else if (strstr(text, "turn the DS4 off")) {
+        W.game_from = W.game_to_front = W.home_from = 0;
         W.off_at = ms() + 9000;
-        W.on_at = is("stays-off") ? 0 : W.off_at + (is("back-at-once") ? 10 : 6000);
+        W.on_at = is("stays-off") ? 0 : W.off_at + (is("back-at-once") ? 10 : is("slow-player") ? 50000 : 6000);
         if (is("keeps-it-on")) W.off_at = W.on_at = 0;
     }
     return 0;
@@ -833,6 +842,9 @@ class VirtualPadProbe(unittest.TestCase):
             del expected["beside_game"], expected["early_cross"]
         self.assertEqual({key: world[key] for key in expected}, expected, text[-3000:])
         self.assertNotIn("secret", text)
+        # The console cuts long messages off, and the way to answer comes last.
+        for message in re.findall(r"^SCREEN (.*)", run.stdout, re.M):
+            self.assertLessEqual(len(message), 150, message)
         return results, world, text, run.stdout
 
     def test_decisions(self):
@@ -843,74 +855,89 @@ class VirtualPadProbe(unittest.TestCase):
         results, world, text, screen = self.play("plain")
         self.assertEqual({key: results.get(key) for key in (
             "reader_before", "by_id", "reader_by_id", "add", "bind", "loop_both", "user_screen_requests",
-            "play_start", "first_added", "game_reacts_added", "rebind", "first_rebound", "game_reacts_rebound",
-            "return_returned", "loop_returned", "first_returned", "game_reacts_returned", "needed", "rumble",
-            "rumble_test_felt", "game_rumble_felt", "reader_rumble", "virtual_pad_removed", "finished")}, {
+            "first_added", "rebind", "first_rebound", "return_returned", "loop_returned", "first_returned",
+            "game_reacts_returned", "works", "rumble", "rumble_test_felt", "play_rumble", "game_rumble_felt",
+            "reader_rumble", "virtual_pad_removed", "finished")}, {
             "reader_before": "ok", "by_id": "reader", "reader_by_id": "ok", "add": "ok", "bind": "ok",
-            "loop_both": "no", "user_screen_requests": "0", "play_start": "game", "first_added": "ds4",
-            "game_reacts_added": "no", "rebind": "ok", "first_rebound": "ds4", "game_reacts_rebound": "no",
-            "return_returned": "yes", "loop_returned": "no", "first_returned": "virtual",
-            "game_reacts_returned": "yes", "needed": "returned", "rumble": "ready", "rumble_test_felt": "yes",
-            "game_rumble_felt": "yes", "reader_rumble": "ok", "virtual_pad_removed": "yes", "finished": "yes"})
+            "loop_both": "no", "user_screen_requests": "0", "first_added": "ds4", "rebind": "ok",
+            "first_rebound": "ds4", "return_returned": "yes", "loop_returned": "no", "first_returned": "virtual",
+            "game_reacts_returned": "yes", "works": "yes", "rumble": "ready", "rumble_test_felt": "yes",
+            "play_rumble": "game", "game_rumble_felt": "yes", "reader_rumble": "ok", "virtual_pad_removed": "yes",
+            "finished": "yes"})
         self.assertRegex(text, r"motors_rumble=\d+ peaks=200/90")
         self.assertRegex(text, r"table_returned=seen devices=2 ds4=1 virtual_listed=1 virtual_user=0x1c15c72f")
         self.assertRegex(text, r"by_id=reader id=0x90300")
-        # A no with presses in the game is a real one.
-        self.assertGreater(int(results["presses_added"]), 20)
-        # The virtual pad stays when the DS4 goes off, and the game stays open.
+        # The virtual pad stays when the DS4 goes off.
         self.assertEqual((world["added"], world["deleted"], world["games"]), ("1", "1", "1"))
         self.assertEqual((world["bt_plain"], world["bt_large"], world["bt_small"]), ("1", "200", "90"))
-        self.assertNotIn("has not sent any vibration", screen)
+        self.assertNotIn("no vibration from the game yet", screen)
         self.assertIn("test complete, thank you", screen)
+        # A log that ends early must tell whether the DS4 was read and used.
+        self.assertRegex(text, r"status ds4=1 game_in_front=1 reports=\d+ in_game=[1-9]\d+ presses=[1-9]\d+")
 
-    def test_which_step_is_needed(self):
-        # The first one that works is the last one tried.
-        results, _, _, screen = self.play("new-one-first")
-        self.assertEqual((results["needed"], results["first_added"], results["finished"]), ("added", "virtual", "yes"))
-        self.assertNotIn("rebind", results)
-        self.assertNotIn("turn the DS4 off", screen)
-        results, _, _, screen = self.play("rebind-flips")
-        self.assertEqual((results["needed"], results["first_rebound"], results["rumble"], results["finished"]),
-                         ("rebound", "virtual", "ready", "yes"))
-        self.assertNotIn("turn the DS4 off", screen)
-        # A game that looks for its pad only when it starts.
-        results, world, _, _ = self.play("looks-once")
-        self.assertEqual((results["game_reacts_returned"], results["needed"], world["games"]), ("no", "restarted", "2"))
-        self.assertEqual((results["game_rumble_felt"], results["finished"]), ("yes", "yes"))
-        # Nothing helps: that is a result as well, and the chip is left alone.
-        results, _, text, screen = self.play("ds4-always-first")
-        self.assertEqual((results["needed"], results["first_restarted"], results["finished"]),
-                         ("none-worked", "ds4", "yes"))
+    def test_game_that_never_reacts(self):
+        # The player gets to the end without a game that can be used.
+        results, world, text, screen = self.play("ds4-always-first")
+        self.assertEqual((results["game_reacts_returned"], results["game_reacts_again"], results["works"],
+                          results["finished"]), ("no", "no", "no", "yes"))
+        self.assertGreater(int(results["presses_returned"]), 20)
+        self.assertEqual(world["games"], "2")
+        self.assertNotIn("hold L3 and R3 together", screen)
+        # And the Bluetooth chip is left alone.
         self.assertNotIn("DS4 RUMBLE", text)
-        self.assertEqual(screen.count("turn the DS4 off"), 1)
-        results, _, _, _ = self.play("rebind-refused")
-        self.assertEqual((results["rebind"], results["needed"]), ("failed", "returned"))
-        results, _, _, _ = self.play("keeps-it-on")
-        self.assertEqual((results["return_returned"], results["needed"], results["finished"]),
-                         ("not-tested", "none-worked", "yes"))
-        self.assertNotIn("game_reacts_returned", results)
+        results, world, _, _ = self.play("second-time")
+        self.assertEqual((results["game_reacts_returned"], results["game_reacts_again"], results["rumble"],
+                          world["games"]), ("no", "yes", "ready", "2"))
+
+    def test_assigning_the_ds4_again_is_only_looked_at(self):
+        for scenario, rebound in (("rebind-flips", "virtual"), ("rebind-refused", "ds4"), ("looks-once", "ds4")):
+            with self.subTest(scenario):
+                results, _, _, screen = self.play(scenario)
+                self.assertEqual((results["first_rebound"], results["works"], results["finished"]),
+                                 (rebound, "yes", "yes"))
+                self.assertLess(screen.index("turn the DS4 off"), screen.index("start a PS5 game now"))
+
+    def test_player_who_does_nothing(self):
+        # Is reminded, and in the end the test stops by itself.
+        for scenario, message in (("keeps-it-on", "the DS4 was not turned off"),
+                                  ("no-game", "no PS5 game was started"), ("ps4-game", "no PS5 game was started")):
+            with self.subTest(scenario):
+                results, world, _, screen = self.play(scenario)
+                self.assertIn(message, screen)
+                self.assertEqual((results["finished"], world["game_presses"]), ("early", "0"))
+                self.assertLess(int(world["seconds"]), 420)
+        self.assertGreater(self.play("no-game")[3].count("start a PS5 game now"), 5)
+        results, _, _, _ = self.play("silent-player")
+        self.assertEqual((results["game_reacts_returned"], results["finished"]), ("none", "early"))
+        # Needs every message twice, and leaves the DS4 off for a while.
+        results, _, _, screen = self.play("slow-player")
+        self.assertEqual((results["works"], results["finished"]), ("yes", "yes"))
+        self.assertEqual(screen.count("the DS4 is off. Press PS"), 2)
+        results, _, _, screen = self.play("long-play")
+        self.assertEqual((results["game_rumble_felt"], results["finished"]), ("yes", "yes"))
+        self.assertEqual(screen.count("play on where the game vibrates"), 2)
 
     def test_a_no_without_a_press_is_asked_again(self):
-        results, _, text, screen = self.play("hasty-player new-one-first")
-        self.assertEqual(text.count("RESULT game_reacts_added="), 2)
-        self.assertIn("presses_added=0", text)
+        results, _, text, screen = self.play("hasty-player")
+        self.assertEqual(text.count("RESULT game_reacts_returned="), 2)
+        self.assertIn("presses_returned=0", text)
         self.assertIn("The question comes again", screen)
-        self.assertEqual((results["game_reacts_added"], results["needed"]), ("yes", "added"))
+        self.assertEqual((results["game_reacts_returned"], results["works"]), ("yes", "yes"))
         # Not without end.
-        _, _, text, _ = self.play("ps4-game")
-        self.assertEqual(text.count("RESULT game_reacts_added="), 2)
+        results, _, text, _ = self.play("never-presses")
+        self.assertEqual((text.count("RESULT game_reacts_returned="), results["works"]), (2, "no"))
 
     def test_first_pad(self):
         # The console may refuse it, or give out the handle that the reader has.
         results, _, _, _ = self.play("open-refused")
-        self.assertEqual((results["first_added"], results["needed"]), ("unknown", "returned"))
+        self.assertEqual((results["first_added"], results["works"]), ("unknown", "yes"))
         results, _, text, _ = self.play("open-gives-the-same")
-        self.assertEqual((results["first_added"], results["needed"], results["finished"]), ("ds4", "returned", "yes"))
+        self.assertEqual((results["first_added"], results["works"], results["finished"]), ("ds4", "yes", "yes"))
         self.assertNotIn("went quiet", text)
         # Closing it may end the other handle. Then the DS4 is opened again.
         results, _, text, _ = self.play("close-ends-both")
         self.assertIn("the reader went quiet after that", text)
-        self.assertEqual((results["needed"], results["finished"]), ("returned", "yes"))
+        self.assertEqual((results["works"], results["finished"]), ("yes", "yes"))
 
     def test_reading_by_id(self):
         results, _, text, _ = self.play("one-handle")
@@ -926,8 +953,8 @@ class VirtualPadProbe(unittest.TestCase):
         self.assertEqual((results["by_id"], results["first_added"], results["first_returned"], results["finished"]),
                          ("reader", "ds4", "virtual", "yes"))
         results, _, _, _ = self.play("reader-refused")
-        self.assertEqual((results["by_id"], results["first_added"], results["needed"], results["finished"]),
-                         ("own", "unknown", "returned", "yes"))
+        self.assertEqual((results["by_id"], results["first_added"], results["works"], results["finished"]),
+                         ("own", "unknown", "yes", "yes"))
         # Without that there is no use in a second pad.
         for scenario in ("id-refused", "ds4-nameless"):
             with self.subTest(scenario):
@@ -939,29 +966,31 @@ class VirtualPadProbe(unittest.TestCase):
         # play() also checks that nothing was pressed or vibrated beside the game.
         _, world, text, _ = self.play("overlay")
         self.assertIn("in front=0 focus=0x60000042 overlay=1", text)
+        # The question waits until the game was in front for a while without a break.
+        before = text[:text.index("Does the game react")]
+        times = [float(line.split()[0]) for line in before.splitlines()
+                 if "in front=1" in line or "press some buttons" in line]
+        self.assertGreater(times[-1] - times[-2], 14.9)
         self.assertGreater(int(world["game_presses"]), 500)
-        results, world, _, _ = self.play("ps4-game")
-        self.assertEqual((results["play_start"], results["needed"], world["game_presses"]),
-                         ("no-game", "none-worked", "0"))
 
     def test_vibration(self):
-        results, world, text, _ = self.play("rebind-flips keeps-vibrating overlay")
+        results, world, text, _ = self.play("keeps-vibrating overlay")
         self.assertEqual((results["game_rumble_felt"], world["bt_plain"]), ("yes", "1"))
         self.assertRegex(text, r"motors_rumble=\d+ peaks=200/90")
         # A game that sends nothing gets one more chance.
-        results, _, _, screen = self.play("rebind-flips vibrates-late")
+        results, _, _, screen = self.play("vibrates-late")
         self.assertEqual((results["game_rumble_felt"], results["finished"]), ("yes", "yes"))
-        self.assertIn("has not sent any vibration yet", screen)
-        results, _, _, screen = self.play("rebind-flips never-vibrates")
+        self.assertIn("no vibration from the game yet", screen)
+        results, _, _, screen = self.play("never-vibrates")
         self.assertEqual((results["motors_rumble"], results["game_rumble_felt"], results["finished"]), ("0", "no", "yes"))
-        self.assertEqual(screen.count("has not sent any vibration yet"), 1)
+        self.assertEqual(screen.count("no vibration from the game yet"), 1)
         # What cannot be read any more must not go on turning.
-        _, world, _, _ = self.play("rebind-flips setting-breaks")
+        _, world, _, _ = self.play("setting-breaks")
         self.assertLess(int(world["bt_felt"]), 20)
         for scenario, result in (("bt-no-thread", "not-started"), ("bt-no-chip", "stopped"), ("bt-no-pad", "not-ready"),
                                  ("bt-drop", "stopped")):
             with self.subTest(scenario):
-                results, world, _, screen = self.play("rebind-flips " + scenario)
+                results, world, _, screen = self.play("" + scenario)
                 self.assertEqual((results["rumble"], results["finished"]), (result, "yes"))
                 self.assertIn("could not be started", screen)
                 self.assertNotIn("rumble_test_felt", results)
@@ -970,7 +999,7 @@ class VirtualPadProbe(unittest.TestCase):
         # play() checks that nothing is written to it while it is off.
         for scenario in ("drops-vibrating", "drops-vibrating quiet-removal", "drops-vibrating same-id"):
             with self.subTest(scenario):
-                results, world, _, _ = self.play("rebind-flips " + scenario)
+                results, world, _, _ = self.play("" + scenario)
                 self.assertEqual((results["return_play"], results["game_rumble_felt"], results["finished"]),
                                  ("yes", "yes", "yes"))
                 self.assertEqual((world["added"], world["deleted"]), ("1", "1"))
@@ -979,7 +1008,7 @@ class VirtualPadProbe(unittest.TestCase):
         for scenario in ("drops-in-game", "drops-in-game same-id"):
             with self.subTest(scenario):
                 results, world, text, _ = self.play(scenario)
-                self.assertEqual((results["return_play"], results["needed"]), ("yes", "added"))
+                self.assertEqual((results["return_start"], results["works"]), ("yes", "yes"))
                 self.assertEqual((world["added"], world["deleted"]), ("1", "1"))
                 self.assertIn("reported=1", text)
                 self.assertEqual(results["finished"], "yes")
@@ -988,25 +1017,30 @@ class VirtualPadProbe(unittest.TestCase):
         results, world, _, _ = self.play("back-at-once")
         self.assertEqual((results["return_returned"], results["finished"]), ("yes", "yes"))
         # Once more, while a button is held and the probe only waits.
-        results, world, _, _ = self.play("looks-once drops-at-question")
-        self.assertEqual((results["return_question"], results["needed"]), ("yes", "restarted"))
+        results, world, _, _ = self.play("drops-at-question")
+        self.assertEqual((results["return_question"], results["works"]), ("yes", "yes"))
         self.assertEqual((results["finished"], world["added"]), ("yes", "1"))
         # Without a line that it went off, after two lines that it came.
-        results, _, _, _ = self.play("looks-once drops-at-question quiet-removal")
-        self.assertEqual((results["return_question"], results["needed"], results["finished"]),
-                         ("yes", "restarted", "yes"))
+        results, _, _, _ = self.play("drops-at-question quiet-removal")
+        self.assertEqual((results["return_question"], results["works"], results["finished"]),
+                         ("yes", "yes", "yes"))
         # Back and off again before it could be read, and off without a line.
         for scenario in ("flickers-at-once", "flickers-late", "quiet-removal"):
             with self.subTest(scenario):
                 results, _, _, _ = self.play(scenario)
-                self.assertEqual((results["return_returned"], results["needed"], results["finished"]),
-                                 ("yes", "returned", "yes"))
+                self.assertEqual((results["return_returned"], results["works"], results["finished"]),
+                                 ("yes", "yes", "yes"))
         # A question without the DS4 leads nowhere.
-        results, _, _, _ = self.play("looks-once drops-at-question second-refused")
-        self.assertEqual((results["game_reacts_restarted"], results["finished"]), ("lost", "early"))
+        results, _, _, _ = self.play("drops-at-question second-refused")
+        self.assertEqual((results["game_reacts_returned"], results["finished"]), ("lost", "early"))
         results, world, _, _ = self.play("lost-for-good")
-        self.assertEqual((results["game_reacts_added"], results["finished"]), ("lost", "early"))
+        self.assertEqual((results["game_reacts_returned"], results["finished"]), ("lost", "early"))
         self.assertLess(int(world["seconds"]), 180)
+        for scenario in ("lost-at-vibration", "drops-at-vibration second-refused"):
+            with self.subTest(scenario):
+                results, _, _, screen = self.play(scenario)
+                self.assertEqual((results["rumble_test_felt"], results["finished"]), ("lost", "early"))
+                self.assertNotIn("play on where", screen)
         results, _, _, screen = self.play("stays-off")
         self.assertEqual((results["return_returned"], results["finished"]), ("no", "early"))
         self.assertIn("stopped early", screen)
@@ -1026,7 +1060,7 @@ class VirtualPadProbe(unittest.TestCase):
         results, _, text, _ = self.play("ds4-screen")
         self.assertRegex(text, r"who uses pad 0x90300 \(not ours\)")
         self.assertRegex(text, r"return_returned=yes after=\d+ms user_screens=0 other_screens=1")
-        self.assertEqual((text.count("user_screen_seen=yes"), results["needed"]), (1, "returned"))
+        self.assertEqual((text.count("user_screen_seen=yes"), results["works"]), (1, "yes"))
 
     def test_assignment(self):
         _, _, text, _ = self.play("bind-late")
@@ -1035,21 +1069,22 @@ class VirtualPadProbe(unittest.TestCase):
         self.assertEqual((results["bind"], results["finished"]), ("failed", "yes"))
 
     def test_never_feeds_itself(self):
-        results, world, _, _ = self.play("reads-virtual")
+        results, world, _, screen = self.play("reads-virtual")
+        self.assertNotIn("turn the DS4 off", screen)
         self.assertEqual((results["loop_both"], results["finished"]), ("yes", "early"))
         self.assertEqual(world["game_presses"], "0")
 
     def test_without_focus_flags(self):
         # Then a running game counts as being in front, and nothing else does.
         results, world, _, _ = self.play("no-flags", beside_game=None)
-        self.assertEqual((results["needed"], results["finished"]), ("returned", "yes"))
+        self.assertEqual((results["works"], results["finished"]), ("yes", "yes"))
 
     def test_rest_mode_waits_before_cleanup(self):
         results, world, _, _ = self.play("rest-mode")
         self.assertEqual(results["finished"], "early")
         self.assertEqual(world["deleted"], "1")
         # With the Bluetooth chip open.
-        results, world, _, _ = self.play("rebind-flips naps")
+        results, world, _, _ = self.play("naps")
         self.assertEqual((results["rumble"], results["finished"], world["slept"]), ("ready", "early", "1"))
         # While the probe sends its own markers.
         results, world, _, _ = self.play("rest-early")
@@ -1059,22 +1094,17 @@ class VirtualPadProbe(unittest.TestCase):
         # Everything is given back before the console sleeps.
         for scenario in ("announced", "announced shutdown"):
             with self.subTest(scenario):
-                results, world, text, _ = self.play("rebind-flips " + scenario)
+                results, world, text, _ = self.play("" + scenario)
                 self.assertEqual((results["finished"], results["virtual_pad_removed"], world["slept"]),
                                  ("early", "yes", "0"))
                 self.assertIn("rest mode or shutdown begins", text)
         # It sleeps before that is done: the rest waits until it is awake.
-        results, world, _, _ = self.play("rebind-flips announced sleeps-fast")
+        results, world, _, _ = self.play("announced sleeps-fast")
         self.assertEqual((results["virtual_pad_removed"], world["slept"]), ("yes", "1"))
 
     def test_stop_file(self):
         results, _, _, _ = self.play("stop-file")
         self.assertEqual((results["finished"], results["virtual_pad_removed"]), ("early", "yes"))
-
-    def test_no_answers(self):
-        results, _, _, _ = self.play("silent-player")
-        self.assertEqual((results["game_reacts_added"], results["needed"], results["finished"]),
-                         ("none", "none-worked", "yes"))
 
     def test_setup_failures_change_nothing(self):
         for scenario in ("no-klog", "no-ds4", "no-hid", "add-refused"):

@@ -3,9 +3,9 @@
  * drive one virtual DualSense for the whole console?
  *
  * Developer tool, not part of a release. It hooks no game. It uses PoorDS4's
- * own reader, creates a virtual DualSense for the DS4's user, sends input to it
- * while a PS5 game is in front, finds out which step makes the game react, and
- * then brings the game's vibration back to the DS4. The player is asked what
+ * own reader, creates a virtual DualSense for the DS4's user, makes it that
+ * user's first pad, sends input to it while a PS5 game is in front, and then
+ * brings the game's vibration back to the DS4. The player is asked what
  * happened.
  * Everything is written to /data/poords4/vpad-probe.log.
  *
@@ -22,8 +22,11 @@
  *   So the virtual pad stayed while the DS4 went off and on again, and the DS4
  *   was read by its device id, as the system's own interface does, because the
  *   user's handle is then meant to be the virtual pad. A PS5 game reacted to
- *   that, also after the DS4 had been off once more. Which of the changes it
- *   needed is not known: this version tries them one after the other.
+ *   that, also after the DS4 had been off once more.
+ * - Without turning the DS4 off, the same game did not react, though the DS4
+ *   was read by its id. A test that waited for the player to get into the game
+ *   led nowhere then. So nothing may depend on a game that reacts, except the
+ *   part that comes after the player said that it does.
  * - What the game sends for the motors arrives in bytes 3 and 4 of the virtual
  *   pad's remote setting.
  * - In this process scePadOpen refuses the user with 0x809b0081, so which pad
@@ -64,6 +67,10 @@
 #define PROBE_WAKE_QUIET_MS UINT64_C(12000)
 #define PROBE_TOTAL_MS (UINT64_C(45) * 60u * 1000u)
 #define PROBE_GAME_MS (UINT64_C(10) * 60u * 1000u)
+#define PROBE_START_MS (UINT64_C(5) * 60u * 1000u)  /* to start a game, and to answer about it */
+#define PROBE_FRONT_MS UINT64_C(15000)      /* a game is open for this long before it is asked about */
+#define PROBE_REMIND_MS UINT64_C(45000)
+#define PROBE_STATUS_MS UINT64_C(15000)
 #define PROBE_SETTING_MS UINT64_C(8)
 #define PROBE_SILENT_MS UINT64_C(200)       /* as in PoorDS4's own rumble: the DS4 stopped sending, */
 #define PROBE_LINK_OLD_MS UINT64_C(1000)    /* and its link may be another one after that */
@@ -94,7 +101,7 @@ static struct {
     int log_fd, lock_fd, klog_fd;
     size_t log_bytes;
     int log_line_open, log_quiet;
-    uint64_t start_ms, tick_ms, tick_wall_ms, stop_check_ms;
+    uint64_t start_ms, tick_ms, tick_wall_ms, stop_check_ms, status_ms;
     int woke;
 
     char line[1024];
@@ -487,6 +494,17 @@ probe_resume_clock(void)
     P.tick_wall_ms = probe_clock(CLOCK_REALTIME);
 }
 
+/* So that a log that ends early still tells what went on. */
+static void
+probe_log_status(uint64_t now)
+{
+    if (now - P.status_ms < PROBE_STATUS_MS) return;
+    P.status_ms = now;
+    poords4_log("[probe] status ds4=%d game_in_front=%d reports=%u in_game=%u presses=%u read_errors=%u "
+                "inserts=%u insert_errors=%u\n", probe_reader_live(now), P.game_front, P.frames, P.front_frames,
+                P.presses, P.read_errors, P.inserts, P.insert_errors);
+}
+
 /* Returns 0 to go on, -1 when the test has to end. */
 static int
 probe_tick(void)
@@ -533,6 +551,7 @@ probe_tick(void)
         probe_poll_setting(now);
     }
     probe_drive_rumble(now);
+    probe_log_status(now);
     usleep(PROBE_TICK_US);
     /* Rest mode most likely fell into that pause: notice it before anything
      * else is called. */
@@ -980,7 +999,7 @@ probe_ds4_lost(void)
 static int
 probe_follow_ds4(const char *when)
 {
-    uint64_t start = probe_ms();
+    uint64_t start = probe_ms(), shown = start;
     unsigned screens = P.user_screens, others = P.other_screens;
     for (unsigned attempt = 0; attempt < 3u; ++attempt) {
         poords4_log("[probe] DS4 is off, reported=%d\n", P.ds4_gone);
@@ -988,6 +1007,10 @@ probe_follow_ds4(const char *when)
             if (probe_ms() - start >= 90000u) {
                 poords4_log("RESULT return_%s=no\n", when);
                 g_probe_stop = 1;
+            }
+            if (probe_ms() - shown >= 20000u) {
+                shown = probe_ms();
+                probe_notify("PoorDS4 test: the DS4 is off. Press PS on it to go on.");
             }
             if (probe_tick() != 0) return -1;
         }
@@ -1010,12 +1033,12 @@ probe_follow_ds4(const char *when)
 
 static int probe_ready(void) { return !g_probe_stop && P.reader_pid > 0 && P.handle > 0; }
 
-/* Until the player holds L3 and R3 together in the game. */
+/* Until the player holds L3 and R3 together. Only for a game that reacts. */
 static int
 probe_play(const char *key, const char *text)
 {
     ProbeHold hold = {0};
-    uint64_t start = probe_ms();
+    uint64_t start = probe_ms(), shown = start;
     unsigned inserts = P.inserts, errors = P.insert_errors, changes = P.setting_changes;
     P.frames = P.disconnected = P.intercepted = P.read_errors = P.front_frames = P.presses = 0;
     P.peak_large = P.peak_small = P.pulses = 0;
@@ -1023,6 +1046,10 @@ probe_play(const char *key, const char *text)
     while (probe_ms() - start < PROBE_GAME_MS) {
         if (probe_tick() != 0) break;
         if (probe_ds4_lost() && probe_follow_ds4("play") != 0) return -1;
+        if (probe_ms() - shown >= 2u * PROBE_REMIND_MS) {
+            shown = probe_ms();
+            probe_notify(text);
+        }
         uint32_t buttons = probe_reader_live(probe_ms()) ? P.pad.buttons : 0;
         /* Only both together count here, so a single one never disarms it. */
         if ((buttons & (PROBE_BTN_L3 | PROBE_BTN_R3)) != (PROBE_BTN_L3 | PROBE_BTN_R3)) buttons = 0;
@@ -1037,80 +1064,100 @@ probe_play(const char *key, const char *text)
     return g_probe_stop ? -1 : 0;
 }
 
-/* Returns 1 when the DS4 was off and is read again, 0 when it stayed on. */
+/* The DS4 goes off and comes back, now after the virtual pad. Returns -1 when
+ * the test has to end. */
 static int
-probe_off_and_on(const char *when)
+probe_off_and_on(const char *when, const char *text)
 {
-    uint64_t start = probe_ms();
-    probe_notify("PoorDS4 test: leave the game open and turn the DS4 off by holding PS for 10 seconds. "
-                 "Then press PS once to turn it on again.");
-    while (probe_ms() - start < 60000u && !probe_ds4_lost())
+    uint64_t start = probe_ms(), shown = 0;
+    while (!probe_ds4_lost()) {
+        uint64_t now = probe_ms();
+        if (now - start >= PROBE_START_MS) {
+            poords4_log("RESULT return_%s=not-tested\n", when);
+            probe_notify("PoorDS4 test: the DS4 was not turned off, so the test ends here.");
+            return -1;
+        }
+        if (!shown || now - shown >= PROBE_REMIND_MS) {
+            shown = now;
+            probe_notify(text);
+        }
         if (probe_tick() != 0) return -1;
-    if (!probe_ds4_lost()) {
-        poords4_log("RESULT return_%s=not-tested\n", when);
-        return 0;
     }
     /* The system gives the DS4 to its user in that time. */
-    if (probe_follow_ds4(when) != 0 || probe_wait(2000) != 0) return -1;
-    return 1;
+    return probe_follow_ds4(when) != 0 || probe_wait(2000) != 0 ? -1 : 0;
 }
 
-/* Asks whether the game reacts now. A no counts only when the game got a press
- * from the virtual pad. Returns 1 for yes, 0 for no or no answer, -1 when the
- * test has to end. */
+/* Waits for a game and asks whether it reacts. Nothing here needs a game that
+ * does. A no counts only when the game got a press from the virtual pad.
+ * Returns 1 for yes, 0 for no, -1 when the test has to end. */
 static int
 probe_try_game(const char *step)
 {
     char key[48];
     int answer = -1;
-    probe_first_pad(step);
-    probe_log_table(step);
+    uint64_t start = probe_ms(), shown = 0, front = 0;
+    P.frames = P.front_frames = P.presses = P.read_errors = 0;
+    while (!front || probe_ms() - front < PROBE_FRONT_MS) {
+        uint64_t now = probe_ms();
+        if (!front && now - start >= PROBE_START_MS) {
+            poords4_log("RESULT game_%s=not-started\n", step);
+            probe_notify("PoorDS4 test: no PS5 game was started, so the test ends here.");
+            return -1;
+        }
+        if (!front && (!shown || now - shown >= PROBE_REMIND_MS)) {
+            shown = now;
+            probe_notify("PoorDS4 test: start a PS5 game now. If one is open already, close it first. "
+                         "A question follows when it runs.");
+        }
+        if (probe_tick() != 0) return -1;
+        if (probe_ds4_lost() && probe_follow_ds4("start") != 0) return -1;
+        front = !P.game_front ? 0 : front ? front : probe_ms();
+    }
     (void)snprintf(key, sizeof(key), "game_reacts_%s", step);
     for (unsigned round = 0; round < 2u && probe_ready(); ++round) {
         P.presses = 0;
-        answer = probe_ask(key, "PoorDS4 test: go to the game and press some buttons. Does it react to the DS4 now?",
-                           120000);
+        answer = probe_ask(key, "PoorDS4 test: press some buttons. Does the game react to the DS4? "
+                                "Answer even if it does not.", PROBE_START_MS);
         poords4_log("RESULT presses_%s=%u\n", step, P.presses);
         if (answer != 0 || P.presses) break;
         probe_notify("PoorDS4 test: the game has not got a button from the DS4 yet. The question comes again.");
         if (probe_wait(3000) != 0) return -1;
     }
-    return !probe_ready() ? -1 : answer == 1;
+    return answer;
 }
 
-/* Which step makes the game react to the virtual pad? From the one that asks
- * the least of the player to the ones that worked before. The game stays open
- * for as long as possible. Returns as probe_try_game. */
+/* Makes the virtual pad the user's first one and lets the player try a game.
+ * Returns as probe_try_game. */
 static int
-probe_find_step(void)
+probe_find_game(void)
 {
-    static const char *const steps[] = {"added", "rebound", "returned", "restarted"};
+    static const struct { const char *step, *text; } rounds[] = {
+        {"returned", "PoorDS4 test: turn the DS4 off by holding PS for 10 seconds. Then press PS once to turn it "
+                     "on again."},
+        {"again", "PoorDS4 test: once more. Close the game, turn the DS4 off by holding PS for 10 seconds, then "
+                  "press PS once to turn it on again."},
+    };
+    /* Would less do? Assigning the DS4 again is only looked at here, without a
+     * game and without the player. */
+    probe_first_pad("added");
+    int32_t result = P.bind ? P.bind(P.ds4_id, P.source.user_id) : -1;
+    probe_resume_clock();
+    poords4_log("RESULT rebind=%s result=0x%08x\n", result == 0 ? "ok" : "failed", (uint32_t)result);
+    if (probe_wait(1000) != 0) return -1;
+    probe_first_pad("rebound");
     int reacts = 0;
-    unsigned step = 0;
-    if (probe_play("start", "PoorDS4 test: start a PS5 game. When you can play, hold L3 and R3 together for "
-                            "3 seconds in the game.") != 0) return -1;
-    for (; step < 4u; ++step) {
+    for (unsigned round = 0; round < 2u && !reacts; ++round) {
         unsigned screens = P.other_screens;
-        if (step == 1u) {
-            int32_t result = P.bind ? P.bind(P.ds4_id, P.source.user_id) : -1;
-            probe_resume_clock();
-            poords4_log("RESULT rebind=%s result=0x%08x\n", result == 0 ? "ok" : "failed", (uint32_t)result);
-            if (probe_wait(1000) != 0) return -1;
-        } else if (step == 2u) {
-            int back = probe_off_and_on(steps[step]);
-            if (back < 0) return -1;
-            if (!back) continue;
-        } else if (step == 3u &&
-                   probe_play("restart", "PoorDS4 test: close the game completely and start it again. When you can "
-                                         "play, hold L3 and R3 together for 3 seconds in the game.") != 0) return -1;
-        reacts = probe_try_game(steps[step]);
-        if (reacts >= 0 && P.other_screens != screens)
+        if (probe_off_and_on(rounds[round].step, rounds[round].text) != 0) return -1;
+        probe_first_pad(rounds[round].step);
+        probe_log_table(rounds[round].step);
+        if (P.other_screens != screens)
             (void)probe_ask("user_screen_seen", "PoorDS4 test: did the PS5 ask on the screen who is using the "
                                                 "controller?", 60000);
-        if (reacts != 0) break;
+        if (!probe_ready()) return -1;
+        reacts = probe_try_game(rounds[round].step);
     }
-    if (reacts < 0 || !probe_ready()) return -1;
-    poords4_log("RESULT needed=%s\n", reacts ? steps[step] : "none-worked");
+    if (reacts >= 0) poords4_log("RESULT works=%s\n", reacts ? "yes" : "no");
     return reacts;
 }
 
@@ -1168,8 +1215,8 @@ probe_try_rumble(void)
     for (unsigned round = 0; round < 2u && probe_ready(); ++round) {
         if (probe_play("rumble", text) != 0) return -1;
         if (P.pulses) break;
-        text = "PoorDS4 test: the game has not sent any vibration yet. Play on where it should vibrate, then hold L3 "
-               "and R3 together for 3 seconds in the game.";
+        text = "PoorDS4 test: no vibration from the game yet. Play on where it should vibrate, then hold L3 and R3 "
+               "together for 3 seconds.";
     }
     if (!probe_ready()) return -1;
     (void)probe_ask("game_rumble_felt", "PoorDS4 test: did the DS4 vibrate in the game?", 60000);
@@ -1195,7 +1242,7 @@ probe_run(void)
     }
     if (probe_add_pad() != 0 || probe_start_forwarding("both") != 0 || probe_wait(3000) != 0) return;
     poords4_log("RESULT user_screen_requests=%u\n", P.user_screens);
-    int reacts = probe_find_step();
+    int reacts = probe_find_game();
     /* Last, because it touches the console's Bluetooth chip. */
     if (reacts < 0 || (reacts && probe_try_rumble() != 0)) return;
     P.completed = probe_ready();
@@ -1269,7 +1316,7 @@ main(void)
     (void)sigaction(SIGTERM, &action, NULL);
     (void)sigaction(SIGINT, &action, NULL);
     (void)sigaction(SIGHUP, &action, NULL);
-    poords4_log("[probe] virtual pad probe version=5 poords4=%s firmware=0x%08x\n",
+    poords4_log("[probe] virtual pad probe version=6 poords4=%s firmware=0x%08x\n",
                 POORDS4_VERSION, kernel_get_fw_version());
 
     int32_t pad_result = -1;
