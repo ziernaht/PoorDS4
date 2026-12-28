@@ -34,6 +34,10 @@
  *   pad's remote setting. In that game it was next to nothing: pulses of 50 ms
  *   at a fifth of the strength, which a motor of the DS4 hardly follows. Its
  *   real effects are haptic audio, which the virtual pad does not get.
+ * - In the next run one import of that game led to code that was not the
+ *   system's. PoorDS4 leaves such a game alone, and so did the hooks for the
+ *   haptic audio. Ordinary vibration was felt then. So the hooks go beside
+ *   other ones now, and into the game while it starts.
  * - In this process scePadOpen refuses the user with 0x809b0081, so which pad
  *   is the user's first one is looked up in the reader's process.
  *
@@ -80,7 +84,6 @@
 #define PROBE_SILENT_MS UINT64_C(200)       /* as in PoorDS4's own rumble: the DS4 stopped sending, */
 #define PROBE_LINK_OLD_MS UINT64_C(1000)    /* and its link may be another one after that */
 #define PROBE_CHIP_LEAD_MS 150u
-#define PROBE_HOOK_WAIT_MS UINT64_C(30000)
 #define PROBE_RUMBLE_MS UINT64_C(45000)     /* three looks for the pad and the longest start-up test */
 
 extern int32_t sceUserServiceInitialize(void *params);
@@ -1181,6 +1184,9 @@ probe_find_game(void)
     poords4_log("RESULT rebind=%s result=0x%08x\n", result == 0 ? "ok" : "failed", (uint32_t)result);
     if (probe_wait(1000) != 0) return -1;
     probe_first_pad("rebound");
+    /* A game gets the hooks for its haptic effects while it starts, like with
+     * PoorDS4: it may ask only once whether its pad has any. */
+    H.on = 1;
     int reacts = 0;
     for (unsigned round = 0; round < 2u && !reacts; ++round) {
         if (probe_off_and_on(rounds[round].step, rounds[round].text) != 0) return -1;
@@ -1238,14 +1244,13 @@ probe_try_rumble(void)
         return 0;
     }
     (void)probe_ask("rumble_test_felt", "PoorDS4 test: did the DS4 vibrate just now?", 60000);
-    /* Now the game's haptic effects. Without them the ordinary vibration is
-     * still worth a try. */
-    H.on = 1;
-    uint64_t start = probe_ms();
-    while (!H.pid && !H.over && probe_ms() - start < PROBE_HOOK_WAIT_MS)
-        if (probe_tick() != 0) return -1;
-    const char *text = "PoorDS4 test: play on where the game vibrates. When you are done, hold L3 and R3 together for "
-                       "3 seconds in the game.";
+    /* Without the game's haptic effects its ordinary vibration is still worth a
+     * try. */
+    const char *text = H.pid ?
+        "PoorDS4 test: play on where the game vibrates. When you are done, hold L3 and R3 together for 3 seconds in "
+        "the game." :
+        "PoorDS4 test: no haptic effects in this game, only ordinary vibration. Play on, then hold L3 and R3 "
+        "together for 3 seconds.";
     for (unsigned round = 0; round < 2u && probe_ready(); ++round) {
         if (probe_play("rumble", text) != 0) return -1;
         if (P.vibrations) break;
@@ -1253,7 +1258,9 @@ probe_try_rumble(void)
                "together for 3 seconds.";
     }
     if (!probe_ready()) return -1;
-    (void)probe_ask("game_rumble_felt", "PoorDS4 test: did the DS4 vibrate in the game?", 60000);
+    (void)probe_ask("game_rumble_felt", H.pid ?
+                    "PoorDS4 test: did you feel the game's effects, such as hits, shots or the road?" :
+                    "PoorDS4 test: did the DS4 vibrate in the game?", 60000);
     /* Writing to the DS4 must not have cost its input. */
     (void)probe_measure_reader("rumble", 2000);
     return 0;
@@ -1352,7 +1359,7 @@ main(void)
     (void)sigaction(SIGTERM, &action, NULL);
     (void)sigaction(SIGINT, &action, NULL);
     (void)sigaction(SIGHUP, &action, NULL);
-    poords4_log("[probe] virtual pad probe version=7 poords4=%s firmware=0x%08x\n",
+    poords4_log("[probe] virtual pad probe version=8 poords4=%s firmware=0x%08x\n",
                 POORDS4_VERSION, kernel_get_fw_version());
 
     int32_t pad_result = -1;

@@ -17,6 +17,10 @@
  * PoorDS4's functions can remove it, and a PoorDS4 with the same haptics
  * recognizes it when this test was killed.
  *
+ * PoorDS4 leaves a game alone when one of its imports leads to somebody else's
+ * code. Here only the two audio imports matter: what others did to the ones of
+ * the pad stays as it is, and a changed audio import is called as before.
+ *
  * Part of vpad_probe_main.c, which has the state P. */
 #ifndef POORDS4_VPAD_PROBE_HAPTICS_H
 #define POORDS4_VPAD_PROBE_HAPTICS_H
@@ -24,7 +28,7 @@
 #include "ds4_haptics.h"
 
 #define PROBE_GAME_FILE POORDS4_DATA_DIR "/vpad-probe-game.txt"
-#define PROBE_HOOK_FRONT_MS UINT64_C(8000)  /* a game is in front for this long before it is touched */
+#define PROBE_HOOK_FRONT_MS UINT64_C(3000)  /* a game is in front for this long before it is touched */
 #define PROBE_HOOK_RETRY_MS UINT64_C(5000)
 #define PROBE_HOOK_TRIES 4u
 #define PROBE_HAPTICS_MS UINT64_C(8)
@@ -53,6 +57,7 @@ static struct {
     uint8_t top[2];
     uint32_t blocks, logged_blocks, strongest;
 } H;
+static GamePadBridgeTriggerArgs g_probe_haptics_args;   /* as they were put into the game */
 
 /* The answers about the last installation come from the report that PoorDS4's
  * functions write. Only its errors are worth a place in the log. */
@@ -74,6 +79,97 @@ probe_haptics_errors(int fd)
         }
 }
 
+/* The module of the game that an address belongs to, for the log. */
+static void
+probe_haptics_module(pid_t target, uint64_t address, char *name, size_t size)
+{
+    uint64_t proc = (uint64_t)kernel_get_proc(target), list = 0, next = 0;
+    (void)snprintf(name, size, "none");
+    if (!proc || kernel_copyout((intptr_t)(proc + 0x3e8), &list, sizeof(list)) != 0 || !list ||
+        kernel_copyout((intptr_t)list, &next, sizeof(next)) != 0) return;
+    for (unsigned count = 0; next && count < 512u; ++count) {
+        GameBridgeDynlibObjectPrefix object;
+        char path[96] = "";
+        if (kernel_copyout((intptr_t)next, &object, sizeof(object)) != 0) return;
+        next = object.next;
+        if (address < object.mapbase || address - object.mapbase >= object.mapsize) continue;
+        if (object.path) (void)kernel_copyout((intptr_t)object.path, path, sizeof(path) - 1u);
+        (void)snprintf(name, size, "%s+0x%llx", path, (unsigned long long)(address - object.mapbase));
+        return;
+    }
+}
+
+/* Not every import leads to where the system put it. Decides what can be
+ * redirected all the same: imports of the pad are not needed and are dropped
+ * from the list, and for the audio ones originals[] becomes what is there now.
+ * found[] is what each slot holds. Returns 0, or -1 when it is not safe. */
+static int
+probe_haptics_foreign(pid_t target, intptr_t originals[POORDS4_GAME_BRIDGE_API_COUNT], GameBridgeImportHook *hooks,
+                      intptr_t *found, uint32_t *count, const char *const *names)
+{
+    uint32_t kept = 0;
+    int taken[2] = {0, 0};
+    for (uint32_t i = 0; i < *count; ++i) {
+        GameBridgeImportHook hook = hooks[i];
+        intptr_t current = 0;
+        if (game_bridge_process_read(target, hook.slot, &current, sizeof(current)) != 0) return -1;
+        if (current != hook.original) {
+            uint8_t code[16] = {0};
+            char module[128];
+            int readable = current > 0 && game_bridge_process_read(target, current, code, sizeof(code)) == 0;
+            int protection = current > 0 ? game_bridge_target_protection(target, current) : -1;
+            probe_haptics_module(target, (uint64_t)current, module, sizeof(module));
+            poords4_log("[probe] import %u %s is changed: 0x%lx instead of 0x%lx protection=0x%x module=%s code=", i,
+                        names[hook.kind], (unsigned long)current, (unsigned long)hook.original, (unsigned)protection,
+                        module);
+            for (unsigned byte = 0; readable && byte < sizeof(code); ++byte) poords4_log("%02x", code[byte]);
+            poords4_log("\n");
+            /* The gateway of a PoorDS4 that could not be removed. */
+            if (readable && (code[0] == 0x48 || code[0] == 0x4c) && code[1] == 0x8d &&
+                (code[2] == 0x15 || code[2] == 0x0d) && code[7] == 0xe9 && code[12] == 0x90 && code[15] == 0x90)
+                return -1;
+            if (hook.kind >= PROBE_KIND_SOUND) {
+                if (!readable || protection < 0 || !(protection & PROT_EXEC)) continue;
+                /* push number; jmp: not looked up yet. That would end at the
+                 * system's function, and undo a redirection made before. */
+                if (code[0] != 0x68 || code[5] != 0xe9) hook.original = current;
+            }
+        }
+        if (hook.kind < PROBE_KIND_SOUND) continue;
+        const unsigned which = hook.kind - PROBE_KIND_SOUND;
+        /* The block has one place for each function. */
+        if (taken[which] && originals[hook.kind] != hook.original) continue;
+        taken[which] = 1;
+        originals[hook.kind] = hook.original;
+        found[kept] = current;
+        hooks[kept++] = hook;
+    }
+    *count = kept;
+    return 0;
+}
+
+/* Puts back every audio import that leads into the block. Returns 0 when none
+ * does any more. */
+static int
+probe_haptics_restore(pid_t target, const GamePadBridgeArgs *input)
+{
+    int result = 0;
+    for (uint32_t i = 0; i < input->import_hook_count; ++i) {
+        int64_t stages[9];
+        intptr_t current = 0;
+        if (input->import_hook_kinds[i] < PROBE_KIND_SOUND) continue;
+        if (game_bridge_process_read(target, input->import_hook_slots[i], &current, sizeof(current)) != 0) {
+            result = -1;
+            continue;
+        }
+        if (current != input->import_hook_gateways[i]) continue;
+        if (poords4_remote_cow_write(target, input->import_hook_slots[i], &input->import_hook_originals[i],
+                                     sizeof(current), (int)input->import_hook_protections[i], stages) != 0)
+            result = -1;
+    }
+    return result;
+}
+
 /* The way of wireless_ds4_game_bridge_run_passive, with its functions, but only
  * the two audio imports are redirected. Returns 1 when that worked, 0 to try
  * again later, -1 when it cannot be done in this game. */
@@ -85,10 +181,11 @@ probe_haptics_install(pid_t target, int report, const char **stage)
         "scePadGetControllerInformation", "scePadGetExtControllerInformation", "scePadGetTriggerEffectState",
         "scePadSetVibration", "scePadSetVibrationMode", "scePadSetTriggerEffect",
         "scePadDeviceClassGetExtendedInformation", "sceAudioOut2PortSetAttributes", "sceAudioOut2PortGetState"};
-    static GamePadBridgeTriggerArgs args;
+    GamePadBridgeTriggerArgs *const args = &g_probe_haptics_args;
     GameBridgeImportHook hooks[POORDS4_GAME_BRIDGE_MAX_IMPORT_HOOKS];
+    intptr_t found[POORDS4_GAME_BRIDGE_MAX_IMPORT_HOOKS];
     intptr_t originals[POORDS4_GAME_BRIDGE_API_COUNT] = {0}, mapping = 0;
-    uint32_t library = 0, count = 0, patched = 0;
+    uint32_t library = 0, count = 0;
     int result = -1;
 
     (void)poords4_game_process_watch_open(&g_game_process_watch, target);
@@ -108,14 +205,18 @@ probe_haptics_install(pid_t target, int report, const char **stage)
     memset(hooks, 0, sizeof(hooks));
     int stale = game_bridge_recover_stale_v1(target, kernel_dynlib_mapbase_addr(target, library), originals,
                                              hooks, &count, report);
-    if (stale != 0) return stale > 0 || stale == -2 ? 0 : -1;
-    memset(&args, 0, sizeof(args));
+    if (stale > 0 || stale == -2) return 0;
+    for (uint32_t i = 0; i < count; ++i) found[i] = hooks[i].original;
+    if (stale != 0 && probe_haptics_foreign(target, originals, hooks, found, &count, names) != 0) return 0;
+    memset(args, 0, sizeof(*args));
     for (uint32_t i = 0; i < count; ++i) {
-        args.haptic.hooks += hooks[i].kind == PROBE_KIND_SOUND;
-        args.haptic.state_hooks += hooks[i].kind == PROBE_KIND_STATE;
+        args->haptic.hooks += hooks[i].kind == PROBE_KIND_SOUND;
+        args->haptic.state_hooks += hooks[i].kind == PROBE_KIND_STATE;
     }
+    /* A changed one that cannot be used may still be changing. */
+    if (!args->haptic.hooks && stale) return 0;
     *stage = "not-in-this-game";
-    if (!args.haptic.hooks) return -1;
+    if (!args->haptic.hooks) return -1;
 
     const uintptr_t code = (uintptr_t)game_audio2_set_attributes_stub, code_end = (uintptr_t)game_pad_bridge_stub_end;
     const uintptr_t state_code = (uintptr_t)game_audio2_get_state_stub;
@@ -123,7 +224,7 @@ probe_haptics_install(pid_t target, int report, const char **stage)
     *stage = "layout";
     if (state_code <= code || state_code >= code_end) return -1;
     const size_t gateways = (code_end - code + 15u) & ~(size_t)15u;
-    if (gateways + POORDS4_GAME_BRIDGE_API_COUNT * 16u > page || sizeof(args) > page) return -1;
+    if (gateways + POORDS4_GAME_BRIDGE_API_COUNT * 16u > page || sizeof(*args) > page) return -1;
 
     *stage = "memory";
     if (g_game_bridge_direct_pid != target) g_game_bridge_direct_cr3 = g_game_bridge_direct_dmap = 0;
@@ -142,64 +243,54 @@ probe_haptics_install(pid_t target, int report, const char **stage)
     }
     if (poords4_remote_mprotect(target, mapping, page, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC) != 0) goto unmap;
 
-    /* All imports are listed, as PoorDS4 does. The ones of the pad stay as
-     * they are, which its recovery and its removal both accept. */
-    args.input.magic = POORDS4_GAME_BRIDGE_MAGIC;
-    args.input.pad_size = POORDS4_GAME_BRIDGE_PAD_SIZE;
-    args.input.reserved1 = POORDS4_GAME_BRIDGE_LAYOUT_V1;
-    args.input.pad_handle = -1;
-    args.input.remote_block = mapping;
-    args.input.remote_block_size = (uint32_t)(2u * page);
-    args.input.read_state_address = originals[0];
-    args.input.read_state_ext_address = originals[1];
-    args.input.read_address = originals[2];
-    args.input.read_ext_address = originals[3];
-    args.input.data_internal_address = originals[4];
-    args.input.controller_info_address = originals[5];
-    args.input.import_hook_count = count;
+    /* When nobody else changed any, all imports are listed, as PoorDS4 does.
+     * The ones of the pad stay as they are, which its recovery and its removal
+     * both accept. */
+    args->input.magic = POORDS4_GAME_BRIDGE_MAGIC;
+    args->input.pad_size = POORDS4_GAME_BRIDGE_PAD_SIZE;
+    args->input.reserved1 = POORDS4_GAME_BRIDGE_LAYOUT_V1;
+    args->input.pad_handle = -1;
+    args->input.remote_block = mapping;
+    args->input.remote_block_size = (uint32_t)(2u * page);
+    args->input.read_state_address = originals[0];
+    args->input.read_state_ext_address = originals[1];
+    args->input.read_address = originals[2];
+    args->input.read_ext_address = originals[3];
+    args->input.data_internal_address = originals[4];
+    args->input.controller_info_address = originals[5];
+    args->input.import_hook_count = count;
     for (uint32_t i = 0; i < count; ++i) {
-        args.input.import_hook_slots[i] = hooks[i].slot;
-        args.input.import_hook_originals[i] = hooks[i].original;
-        args.input.import_hook_gateways[i] = mapping + (intptr_t)(gateways + hooks[i].kind * 16u);
-        args.input.import_hook_protections[i] = hooks[i].protection;
-        args.input.import_hook_kinds[i] = hooks[i].kind;
+        args->input.import_hook_slots[i] = hooks[i].slot;
+        args->input.import_hook_originals[i] = hooks[i].original;
+        args->input.import_hook_gateways[i] = mapping + (intptr_t)(gateways + hooks[i].kind * 16u);
+        args->input.import_hook_protections[i] = hooks[i].protection;
+        args->input.import_hook_kinds[i] = hooks[i].kind;
     }
-    args.magic = POORDS4_TRIGGER_ARGS_MAGIC;
-    args.haptic.magic = POORDS4_HAPTIC_MAGIC;
-    args.haptic.fp_set_attributes = originals[PROBE_KIND_SOUND];
-    args.haptic.fp_get_state = originals[PROBE_KIND_STATE];
-    if (game_bridge_process_write(target, args_at, &args, sizeof(args)) != 0) goto unmap;
+    args->magic = POORDS4_TRIGGER_ARGS_MAGIC;
+    args->haptic.magic = POORDS4_HAPTIC_MAGIC;
+    args->haptic.fp_set_attributes = originals[PROBE_KIND_SOUND];
+    args->haptic.fp_get_state = originals[PROBE_KIND_STATE];
+    if (game_bridge_process_write(target, args_at, args, sizeof(*args)) != 0) goto unmap;
 
     *stage = "redirect";
-    for (; patched < count; ++patched) {
+    for (uint32_t i = 0; i < count; ++i) {
         int64_t stages[9];
-        intptr_t current = 0, gateway = args.input.import_hook_gateways[patched];
-        if (hooks[patched].kind < PROBE_KIND_SOUND) continue;
-        if (game_bridge_process_read(target, hooks[patched].slot, &current, sizeof(current)) != 0 ||
-            current != hooks[patched].original) goto undo;
-        if (poords4_remote_cow_write(target, hooks[patched].slot, &gateway, sizeof(gateway),
-                                     (int)hooks[patched].protection, stages) != 0) {
-            patched++;      /* it can have been written all the same */
-            goto undo;
+        intptr_t current = 0, gateway = args->input.import_hook_gateways[i];
+        if (hooks[i].kind < PROBE_KIND_SOUND) continue;
+        if (game_bridge_process_read(target, hooks[i].slot, &current, sizeof(current)) != 0 ||
+            (current != found[i] && current != hooks[i].original) ||
+            /* When this fails it can have been written all the same. */
+            poords4_remote_cow_write(target, hooks[i].slot, &gateway, sizeof(gateway),
+                                     (int)hooks[i].protection, stages) != 0) {
+            /* The block stays: a thread of the game may be in it. */
+            if (probe_haptics_restore(target, &args->input) != 0)
+                poords4_log("[probe] an import could not be put back, close the game\n");
+            return result;
         }
     }
     g_game_bridge_direct_args = args_at;
     H.args = args_at;
     return 1;
-
-undo:
-    /* The block stays: a thread of the game may be in it. */
-    while (patched-- > 0) {
-        int64_t stages[9];
-        intptr_t current = 0;
-        if (hooks[patched].kind < PROBE_KIND_SOUND ||
-            game_bridge_process_read(target, hooks[patched].slot, &current, sizeof(current)) != 0 ||
-            current != args.input.import_hook_gateways[patched]) continue;
-        if (poords4_remote_cow_write(target, hooks[patched].slot, &hooks[patched].original, sizeof(current),
-                                     (int)hooks[patched].protection, stages) != 0)
-            poords4_log("[probe] an import could not be put back, close the game\n");
-    }
-    return result;
 
 unmap:
     (void)poords4_remote_unmap(target, mapping, 2u * page);
@@ -266,6 +357,11 @@ probe_haptics_remove(void)
     (void)wireless_ds4_haptic_connect(H.pid, H.args, 0);
     int gone = wireless_ds4_game_bridge_image_state(H.pid) > 0;
     int result = gone ? -2 : wireless_ds4_game_bridge_remove(H.pid, H.args);     /* -2: it does not run any more */
+    /* It touches nothing when another import was changed in the meantime. */
+    if (result == -1) {
+        poords4_log("[probe] haptics: the game was changed meanwhile, only the own imports are put back\n");
+        result = probe_haptics_restore(H.pid, &g_probe_haptics_args.input);
+    }
     probe_credentials(1);
     poords4_log("RESULT haptics_removed=%s\n", result == -2 ? "game-closed" : result == 0 ? "yes" : "no");
     probe_haptics_forget();

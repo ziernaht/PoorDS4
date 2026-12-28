@@ -126,7 +126,10 @@ FUNCTIONS = "".join(
         ("int", "wireless_ds4_game_bridge_abandon"), ("static int", "game_rumble_transfer"),
         ("void", "wireless_ds4_haptic_enable"), ("static int", "haptic_target"), ("int", "wireless_ds4_haptic_read"),
         ("int", "wireless_ds4_haptic_frames"), ("int", "wireless_ds4_haptic_connect"),
-        ("int", "wireless_ds4_haptic_copy"), ("int", "wireless_ds4_game_bridge_remove")))
+        ("int", "wireless_ds4_haptic_copy"), ("int", "wireless_ds4_game_bridge_quiesce"),
+        ("static int", "game_bridge_recover_stale_v1"), ("int", "wireless_ds4_game_bridge_remove")))
+OBJECT = SOURCE[:SOURCE.index("} GameBridgeDynlibObjectPrefix;")]
+OBJECT = OBJECT[OBJECT.rindex("typedef struct"):] + "} GameBridgeDynlibObjectPrefix;\n"
 
 # Stands in for wireless_ds4.c: same helper names, modeled system behind them.
 WORLD = r'''
@@ -212,7 +215,7 @@ static struct {
     struct {
         intptr_t slot[5];       /* pad, pad, sound, state, sound in another module */
         int writable, sound_ready, scans, writes, mapped, runs_code;
-        uint8_t *block;
+        uint8_t *block, *old;   /* ours, and what a PoorDS4 left */
         uint32_t state[2];
         uint64_t sound_us, asked_us;
         int hears, was_hooked, busy;
@@ -563,6 +566,7 @@ int sceKernelPollEventFlag(intptr_t flag, uint64_t bits, unsigned int mode, uint
 /* ---- the running game ---- */
 typedef struct { intptr_t slot, original; uint32_t protection, kind; } GameBridgeImportHook;
 typedef struct { int fd, error; pid_t pid; uint32_t events; } PoorDS4GameProcessWatch;
+@OBJECT@
 static pid_t g_game_bridge_direct_pid = -1;
 static PoorDS4GameProcessWatch g_game_process_watch = {.fd = -1, .pid = -1};
 static intptr_t g_game_bridge_direct_args;
@@ -594,7 +598,23 @@ static int game_call(pid_t pid) {
     if (W.elevated || W.caps) W.wrong = 1;
     return game_gone(pid) ? -1 : 0;
 }
+/* Code that others put into the game. */
+static const uint8_t theirs[3][16] = {
+    {0x55, 0x48, 0x89, 0xe5, 1}, {0x68, 7, 0, 0, 0, 0xe9, 2}, {0x55, 0x48, 0x89, 0xe5, 3}};
+#define THEIRS(n) ((intptr_t)theirs[n])
+/* What the import i leads to before anything is redirected. */
+static intptr_t import_of(int i) {
+    static const intptr_t own[HOOKS] = {PAD_READ, PAD_READ + 16, SOUND, STATE, SOUND};
+    if (is("pad-changed") && i == 1) return THEIRS(0);
+    if (is("sound-changed") && (i == 2 || (i == 4 && !is("sound-changed-once")))) return THEIRS(0);
+    if (is("state-changed") && i == 3) return THEIRS(2);
+    if (is("not-looked-up") && i >= 2) return THEIRS(1);
+    if (is("leads-nowhere") && i == 2) return 0x123450;
+    return own[i];
+}
 static int in_game(intptr_t at, size_t n) {
+    if (at >= THEIRS(0) && at + (intptr_t)n <= THEIRS(3)) return 3;
+    if (W.g.old && at >= (intptr_t)W.g.old && at + (intptr_t)n <= (intptr_t)W.g.old + 2 * POORDS4_TARGET_PAGE_SIZE) return 4;
     for (int i = 0; i < HOOKS; i++) if (at == (intptr_t)&W.g.slot[i] && n == sizeof W.g.slot[0]) return 1;
     return W.g.block && at >= (intptr_t)W.g.block && at + (intptr_t)n <= (intptr_t)W.g.block + 2 * POORDS4_TARGET_PAGE_SIZE ? 2 : 0;
 }
@@ -603,6 +623,7 @@ static int game_bridge_process_read(pid_t pid, intptr_t at, void *out, size_t n)
     system_call();
     if (game_gone(pid) || is("unreadable-game") || unreadable()) return -1;
     if (!in_game(at, n)) {
+        if (is("leads-nowhere") && at == 0x123450) return -1;
         if ((at != (intptr_t)loud && at != (intptr_t)silent)) W.wrong = 1;
         if (n > sizeof loud) return -1;
     }
@@ -613,7 +634,8 @@ static int game_bridge_process_write(pid_t pid, intptr_t at, const void *in, siz
     system_call();
     if (game_gone(pid)) return -1;
     int where = in_game(at, n);
-    if (!where || (where == 1 && !W.g.writable)) { W.wrong = 1; return -1; }
+    /* Only the recovery writes to an import without more ado. */
+    if (!where || where == 3 || (where == 1 && !W.g.writable && !W.g.old)) { W.wrong = 1; return -1; }
     if (is("args-refused") && n == sizeof(GamePadBridgeTriggerArgs)) return -1;
     memcpy((void *)at, in, n);
     return 0;
@@ -665,39 +687,94 @@ static intptr_t game_bridge_resolve_haptic(pid_t pid, const char *name, int fd) 
     report_printf(fd, "haptic_import enabled=1 name=%s\n", name);
     return is("no-audio2") || (is("second-has-audio2") && W.games == 1) || (state && is("never-asks")) ? 0 : state ? STATE : SOUND;
 }
-static int game_bridge_recover_stale_v1(pid_t pid, intptr_t base, const intptr_t *originals, GameBridgeImportHook *hooks,
-                                        uint32_t *count, int fd) {
+static int game_bridge_target_protection(pid_t pid, intptr_t at) {
+    if (game_call(pid)) return -1;
+    return at == 0x123450 ? -1 : is("not-code") ? PROT_READ : PROT_READ | PROT_EXEC;
+}
+/* The list of the game's modules. */
+static intptr_t kernel_get_proc(pid_t pid) {
+    static uint8_t proc[0x3f0];
+    static GameBridgeDynlibObjectPrefix modules[2];
+    static void *first;
+    if (game_call(pid)) return 0;
+    memset(modules, 0, sizeof modules);
+    modules[0].next = (uint64_t)(uintptr_t)&modules[1]; modules[0].mapbase = 0x1000; modules[0].mapsize = 0x1000;
+    modules[1].mapbase = (uint64_t)THEIRS(0) - 0x20; modules[1].mapsize = 0x40;
+    modules[1].path = (uint64_t)(uintptr_t)"/app0/their.prx";
+    first = &modules[0];
+    void **list = &first;
+    memcpy(proc + 0x3e8, &list, sizeof list);
+    return (intptr_t)proc;
+}
+static int kernel_copyout(intptr_t at, void *out, size_t n) {
+    system_call();
+    if (n == 95) { strncpy(out, (const char *)at, n); return 0; }       /* a path */
+    memcpy(out, (const void *)at, n);
+    return 0;
+}
+static int game_bridge_make_gateway(uint8_t gateway[16], intptr_t at, intptr_t args, intptr_t code, int which);
+/* What a PoorDS4 leaves when it is killed: every import leads to its block. */
+static void leave_old_hooks(const GameBridgeImportHook *hooks, uint32_t count, const intptr_t *originals) {
+    GamePadBridgeArgs args = {.magic = POORDS4_GAME_BRIDGE_MAGIC, .pad_size = POORDS4_GAME_BRIDGE_PAD_SIZE,
+                              .reserved1 = POORDS4_GAME_BRIDGE_LAYOUT_V1, .import_hook_count = count};
+    W.g.old = aligned_alloc(POORDS4_TARGET_PAGE_SIZE, 2 * POORDS4_TARGET_PAGE_SIZE);
+    memset(W.g.old, 0, 2 * POORDS4_TARGET_PAGE_SIZE);
+    args.remote_block = (intptr_t)W.g.old;
+    args.remote_block_size = 2 * POORDS4_TARGET_PAGE_SIZE - is("left-over-odd");
+    args.read_state_address = originals[0]; args.read_state_ext_address = originals[1];
+    args.read_address = originals[2]; args.read_ext_address = originals[3];
+    args.data_internal_address = originals[4]; args.controller_info_address = originals[5];
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t gateway[16];
+        args.import_hook_slots[i] = hooks[i].slot; args.import_hook_originals[i] = hooks[i].original;
+        args.import_hook_protections[i] = hooks[i].protection; args.import_hook_kinds[i] = hooks[i].kind;
+        args.import_hook_gateways[i] = args.remote_block + 0x100 + 16 * i;
+        (void)game_bridge_make_gateway(gateway, args.import_hook_gateways[i], args.remote_block + POORDS4_TARGET_PAGE_SIZE,
+                                       args.remote_block, 2);
+        memcpy((void *)args.import_hook_gateways[i], gateway, 16);
+        *(intptr_t *)hooks[i].slot = args.import_hook_gateways[i];
+    }
+    memcpy(W.g.old + POORDS4_TARGET_PAGE_SIZE, &args, sizeof args);
+}
+static int game_bridge_collect_import_hooks(pid_t pid, intptr_t base, const intptr_t *originals, GameBridgeImportHook *hooks,
+                                            uint32_t *count, int fd, int changed_too, int all_modules) {
     static const uint32_t kinds[HOOKS] = {0, 2, 12, 13, 12};
     if (game_call(pid)) return -1;
-    if (base != 0xf0000 || originals[0] != PAD_READ || originals[2] != PAD_READ + 16) W.wrong = 1;
+    if (!changed_too || all_modules || base != 0xf0000 || originals[0] != PAD_READ || originals[2] != PAD_READ + 16) W.wrong = 1;
     W.g.scans++;
     W.g.busy = 1;
     for (int i = 0; i < 150; i++) sim_usleep(4000);
     W.g.busy = 0;
     if (game_gone(pid)) return -2;
-    if (is("loads-long") && W.g.scans < 3) { report_printf(fd, "stale_recovery_error=import_scan\n"); return -2; }
-    if (is("loads-forever")) { report_printf(fd, "stale_recovery_error=import_scan\n"); return -2; }
-    if (is("left-over") && W.g.scans == 1) return 1;
-    if (is("foreign-hook")) { report_printf(fd, "stale_recovery_error=unowned_import index=2\n"); return -1; }
+    if ((is("loads-long") && W.g.scans < 3) || is("loads-forever")) {
+        report_printf(fd, "import_scan_error=first_object\n");
+        return -1;
+    }
     *count = 0;
     for (unsigned i = 0; i < HOOKS; i++) {
         if (originals[kinds[i]] <= 0 || (is("not-imported") && kinds[i] >= 12)) continue;
         hooks[(*count)++] = (GameBridgeImportHook){(intptr_t)&W.g.slot[i], originals[kinds[i]], PROT_READ + i * 16, kinds[i]};
     }
+    if (is("left-over") && W.g.scans == 1) leave_old_hooks(hooks, *count, originals);
     return 0;
 }
 @FUNCTIONS@
 /* Where a call of the game goes: the block's arguments, or NULL for the console itself. */
-static PoorDS4HapticTap *called(intptr_t slot, intptr_t original, const uint8_t *code) {
+static PoorDS4HapticTap *called(int import, const uint8_t *code) {
+    const intptr_t slot = W.g.slot[import], original = import_of(import), system = import == 3 ? STATE : SOUND;
+    /* Looked up in the first call, or by the one who put the import back. */
+    const int looked_up = original == THEIRS(1);
     uint8_t *gateway = (uint8_t *)slot;
     int32_t to_args, to_code;
-    if (slot == original) return NULL;
+    if (slot == original || (looked_up && slot == system) || in_game(slot, 16) == 4 ||
+        (is("covered-later") && slot == THEIRS(2))) return NULL;
     if (in_game(slot, 16) != 2 || !W.g.runs_code || memcmp(gateway, "\x4c\x8d\x15", 3) || gateway[7] != 0xe9) { W.wrong = 1; return NULL; }
     memcpy(&to_args, gateway + 3, 4); memcpy(&to_code, gateway + 8, 4);
     GamePadBridgeTriggerArgs *args = (GamePadBridgeTriggerArgs *)(gateway + 7 + to_args);
     if ((uint8_t *)args != W.g.block + POORDS4_TARGET_PAGE_SIZE || args->input.magic != POORDS4_GAME_BRIDGE_MAGIC ||
         args->magic != POORDS4_TRIGGER_ARGS_MAGIC || args->haptic.magic != POORDS4_HAPTIC_MAGIC ||
-        args->haptic.fp_set_attributes != SOUND || args->haptic.fp_get_state != (is("never-asks") ? 0 : STATE) ||
+        args->haptic.fp_set_attributes != (looked_up || is("leads-nowhere") ? SOUND : import_of(2)) ||
+        args->haptic.fp_get_state != (is("never-asks") ? 0 : looked_up ? STATE : import_of(3)) ||
         memcmp(gateway + 12 + to_code, code, 10)) { W.wrong = 1; return NULL; }
     return &args->haptic;
 }
@@ -708,18 +785,21 @@ static void game_plays(void) {
     if (game_gone(90 + W.games) || !in_game_ready()) return;
     if (W.g.pid != 90 + W.games) {
         /* A new process: nothing of the old one is left. */
-        if (W.g.pid) free(W.g.block);
+        if (W.g.pid) { free(W.g.block); free(W.g.old); }
         memset(&W.g, 0, sizeof W.g);
         W.g.pid = 90 + W.games;
-        W.g.slot[0] = PAD_READ; W.g.slot[1] = PAD_READ + 16; W.g.slot[2] = W.g.slot[4] = SOUND; W.g.slot[3] = STATE;
+        for (int i = 0; i < HOOKS; i++) W.g.slot[i] = import_of(i);
     }
+    if (is("changes-later") && W.vibrates_from && ms() > W.vibrates_from) W.g.slot[0] = THEIRS(2);
+    if (is("covered-later") && W.vibrates_from && ms() > W.vibrates_from + 5000 && in_game(W.g.slot[2], 16) == 2) W.g.slot[2] = THEIRS(2);
     if (W.us - W.g.sound_us > 1000000) W.g.sound_us = W.us;
     for (; W.g.sound_us + 5333 <= W.us; W.g.sound_us += 5333) {
         PoorDS4HapticTap *tap;
-        if (W.g.sound_us - W.g.asked_us > 100000 && !is("never-asks")) {
+        if (is("asks-once") ? !W.g.asked_us && ms() > W.game_to_front + 5000 :
+            W.g.sound_us - W.g.asked_us > 100000 && !is("never-asks")) {
             W.g.asked_us = W.g.sound_us;
             W.g.state[0] = is("console-knows") ? 0x20004 : 0; W.g.state[1] = is("console-knows") ? 100 : 0;
-            tap = called(W.g.slot[3], STATE, game_audio2_get_state_stub);
+            tap = called(3, game_audio2_get_state_stub);
             if (tap) poords4_haptic_state(tap, 0x60001, (uint64_t)(uintptr_t)W.g.state, 0);
             W.g.hears = (W.g.state[0] & 4) && (W.g.state[0] >> 16 & 255) && (W.g.state[1] & 0xffff);
         }
@@ -727,7 +807,7 @@ static void game_plays(void) {
         int plays = (W.g.hears || is("never-asks")) && W.vibrates_from && ms() >= W.vibrates_from && ms() % 2000 < 300;
         uint64_t block = (uint64_t)(uintptr_t)(plays ? loud : silent);
         entry.value = (uint64_t)(uintptr_t)&block;
-        tap = called(W.g.slot[2], SOUND, game_audio2_set_attributes_stub);
+        tap = called(2, game_audio2_set_attributes_stub);
         if (tap) { W.g.was_hooked = 1; poords4_haptic_call(tap, 0x60001, (uint64_t)(uintptr_t)&entry, 1); }
     }
 }
@@ -906,7 +986,7 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
         int again = strstr(text, "Does the game react") && W.looking == 1;
         W.questions++;
         W.button = 2;
-        W.looking = strstr(text, "Does the game react") ? 1 : strstr(text, "did the DS4 vibrate") ? 2 : 0;
+        W.looking = strstr(text, "Does the game react") ? 1 : strstr(text, "did the DS4 vibrate") || strstr(text, "did you feel") ? 2 : 0;
         W.home_from = 0;
         W.button_from = ms() + 1000;
         if (W.looking == 1) {
@@ -932,7 +1012,7 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
         if (is("drops-in-game")) { W.off_at = (ms() + 15000) / 1000 * 1000 + 800; W.on_at = W.off_at + 6000; }
         if (is("rest-mode")) W.slept = 1;
         if (is("stop-file")) W.stop_at = (ms() + 15000) / 1000 * 1000 + 600;
-    } else if (strstr(text, "game vibrates") || strstr(text, "it should vibrate")) {
+    } else if (strstr(text, "game vibrates") || strstr(text, "Play on, then") || strstr(text, "it should vibrate")) {
         if (!is("never-vibrates") && (!is("vibrates-late") || strstr(text, "it should vibrate"))) W.vibrates_from = ms() + 4000;
         W.home_from = 0;
         W.play_until = ms() + (is("long-play") ? 100000 : 20000);
@@ -1025,12 +1105,18 @@ int main(int argc, char **argv) {
     }
     probe_main();
     int hooked = 0;
-    if (!game_gone(W.g.pid)) hooked = W.g.slot[0] != PAD_READ || W.g.slot[1] != PAD_READ + 16 || W.g.slot[2] != SOUND ||
-        W.g.slot[3] != STATE || W.g.slot[4] != SOUND;
+    static const intptr_t system[HOOKS] = {PAD_READ, PAD_READ + 16, SOUND, STATE, SOUND};
+    for (int i = 0; i < HOOKS && !game_gone(W.g.pid); i++) {
+        if (is("changes-later") && i == 0) hooked |= 4 * (W.g.slot[i] != THEIRS(2));
+        else if (is("covered-later") && i == 2) hooked |= 4 * (W.g.slot[i] != THEIRS(2));
+        else if (is("left-over-odd")) hooked |= in_game(W.g.slot[i], 16) != 4;  /* not ours to remove */
+        else if (W.g.slot[i] != import_of(i) && !(import_of(i) == THEIRS(1) && W.g.slot[i] == system[i])) hooked |= 1;
+    }
     GamePadBridgeTriggerArgs *left = W.g.block ? (GamePadBridgeTriggerArgs *)(W.g.block + POORDS4_TARGET_PAGE_SIZE) : NULL;
     if (left && !game_gone(W.g.pid) && left->haptic.connect) hooked |= 2;
     printf("HOOKS hooked=%d mapped=%d was_hooked=%d scans=%d\n", hooked, W.g.mapped, W.g.was_hooked, W.g.scans);
     free(W.g.block);
+    free(W.g.old);
     printf("WORLD pad=%d added=%d deleted=%d reader=%d elevated=%d wrong=%d leaked=%x early=%d second=%d "
            "stuck=%u early_cross=%u beside_game=%u game_presses=%u questions=%d seconds=%llu games=%d "
            "bt_left=%d bt_plain=%d bt_unsafe=%u bt_felt=%u bt_large=%u bt_small=%u slept=%d\n",
@@ -1050,7 +1136,7 @@ class VirtualPadProbe(unittest.TestCase):
         cls.data = root / "data"
         (root / "ps5").mkdir()
         (root / "ps5" / "payload.h").write_text("#pragma once\nvoid payload_exit(int code);\n")
-        world = WORLD.replace("@BRIDGE@", BRIDGE).replace("@FUNCTIONS@", FUNCTIONS)
+        world = WORLD.replace("@BRIDGE@", BRIDGE).replace("@FUNCTIONS@", FUNCTIONS).replace("@OBJECT@", OBJECT)
         (root / "world.c").write_text(world)
         (root / "writer.h").write_text(WRITER)
         (root / "harness.c").write_text(HARNESS)
@@ -1253,14 +1339,20 @@ class VirtualPadProbe(unittest.TestCase):
                          ("installed", "0", "10", "yes", "yes", "yes"))
         self.assertRegex(text, r"haptics port=0x60001 frames=256 blocks=\d+")
         self.assertRegex(text, r"haptics 10s blocks=18\d\d strongest=100% motors=[1-9]\d+/[1-9]\d+ hooks=2/1 "
-                               r"asked=\d+ said=0x0/0/0 result=0x0 changed=[1-9]\d")
+                               r"asked=\d+ said=0x0/0/0 result=0x0 changed=[1-9]\d+")
         self.assertEqual((world["was_hooked"], world["scans"], world["mapped"]), ("1", "1", "1"))
         self.assertGreater(int(world["bt_large"]), 60)
         self.assertGreater(int(world["bt_small"]), 60)
         self.assertNotIn("no vibration from the game yet", screen)
-        # The game is only touched after the player said that it reacts.
-        self.assertLess(text.index("rumble_test_felt"), text.index("haptics=installed"))
-        self.assertLess(text.index("haptics=installed"), text.index("play on where"))
+        # The game may ask only once, while it starts.
+        self.assertLess(text.index("in front=1"), text.index("haptics=installed"))
+        self.assertLess(text.index("haptics=installed"), text.index("game_reacts_returned"))
+        self.assertIn("play on where the game vibrates", screen)
+        self.assertIn("did you feel the game's effects", screen)
+        self.assertNotIn("is changed", text)
+        self.assertNotIn("changed meanwhile", text)
+        results, _, _, _ = self.play("haptics asks-once")
+        self.assertEqual((results["vibrations_rumble"], results["game_rumble_felt"]), ("10", "yes"))
         for scenario, answers in (("never-asks", "hooks=2/0 asked=0 "), ("console-knows", "said=0x4/2/100 result=0x0 changed=0")):
             with self.subTest(scenario):
                 results, _, text, _ = self.play("haptics " + scenario)
@@ -1296,7 +1388,7 @@ class VirtualPadProbe(unittest.TestCase):
         self.assertEqual((results["haptics_removed"], results["finished"], text.count("haptics=installed")), ("yes", "yes", 2))
         front, hooked = (float(re.findall(pattern, text, re.M)[-1]) for pattern in
                          (r"^ *([\d.]+) .*in front=1", r"^ *([\d.]+) RESULT haptics=installed"))
-        self.assertGreater(hooked - front, 7.9)
+        self.assertGreater(hooked - front, 2.9)
         # What cannot be read any more must not go on turning.
         results, _, text, _ = self.play("haptics goes-unreadable", hooked=1)
         self.assertEqual((results["haptics_removed"], results["finished"]), ("no", "yes"))
@@ -1307,16 +1399,19 @@ class VirtualPadProbe(unittest.TestCase):
         for scenario, stage, tries, mapped in (
                 ("no-audio2", "not-in-this-game", 1, 0), ("not-imported", "not-in-this-game", 1, 0),
                 ("no-kekcall", "memory", 1, 0), ("map-refused", "memory", 1, 0), ("protect-refused", "memory", 1, 0),
-                ("args-refused", "memory", 1, 0), ("foreign-hook", "imports", 1, 0), ("loads-forever", "imports", 4, 0),
+                ("args-refused", "memory", 1, 0), ("not-code sound-changed", "imports", 4, 0),
+                ("left-over-odd", "imports", 4, 0), ("loads-forever", "imports", 4, 0),
                 ("no-libpad", "symbols", 4, 0), ("write-refused", "redirect", 1, 1), ("write-half", "redirect", 1, 1),
-                ("unreadable-game", "redirect", 1, 1)):
+                ("unreadable-game", "imports", 4, 0)):
             with self.subTest(scenario):
-                results, world, text, _ = self.play(scenario)
+                results, world, text, screen = self.play(scenario)
+                self.assertIn("no haptic effects in this game", screen)
+                self.assertIn("did the DS4 vibrate in the game?", screen)
                 self.assertEqual((results["haptics"], results["game_rumble_felt"], results["finished"],
                                   world["mapped"]), ("not-possible", "yes", "yes", str(mapped)))
                 self.assertIn(f"RESULT haptics=not-possible stage={stage} try={tries} ", text)
                 self.assertNotIn("haptics_removed", results)
-        self.assertIn("game: stale_recovery_error=unowned_import index=2", self.play("foreign-hook")[2])
+        self.assertIn("game: import_scan_error=first_object", self.play("loads-forever")[2])
         for scenario, tries in (("loads-long", 3), ("left-over", 2)):
             with self.subTest(scenario):
                 results, _, text, _ = self.play("haptics " + scenario)
@@ -1326,6 +1421,38 @@ class VirtualPadProbe(unittest.TestCase):
                 self.assertIn("RESULT haptics=later stage=imports try=1 ", text)
                 times = [float(at) for at in re.findall(r"^ *([\d.]+) RESULT haptics=", text, re.M)]
                 self.assertGreater(min(b - a for a, b in zip(times, times[1:])), 4.9)
+
+    def test_haptics_beside_other_hooks(self):
+        # Somebody else's code in the game is no reason to give up, and it stays.
+        for scenario, hooks, change in (
+                ("pad-changed", "2/1", "import 1 scePadRead is changed"),
+                ("sound-changed", "2/1", "import 2 sceAudioOut2PortSetAttributes is changed"),
+                ("sound-changed-once", "1/1", "import 2 sceAudioOut2PortSetAttributes is changed"),
+                ("state-changed", "2/1", "import 3 sceAudioOut2PortGetState is changed"),
+                ("pad-changed sound-changed state-changed", "2/1", "import 1 scePadRead is changed"),
+                ("not-looked-up", "2/1", "code=6807000000e90200"),
+                ("changes-later", "2/1", "")):
+            with self.subTest(scenario):
+                results, world, text, _ = self.play("haptics " + scenario)
+                self.assertEqual((results["haptics"], results["game_rumble_felt"], results["haptics_removed"],
+                                  results["finished"], world["was_hooked"]), ("installed", "yes", "yes", "yes", "1"))
+                self.assertGreaterEqual(int(results["vibrations_rumble"]), 10)
+                self.assertIn(f"hooks={hooks} asked=", text)
+                self.assertIn(change, text)
+        text = self.play("haptics pad-changed")[2]
+        self.assertRegex(text, r"instead of 0x100010 protection=0x5 module=/app0/their\.prx\+0x20 code=554889e50100")
+        self.assertEqual(text.count("is changed"), 1)
+        self.assertNotIn("changed meanwhile", text)
+        # Somebody who comes later stays too, and the rest is put back.
+        for scenario in ("changes-later", "covered-later"):
+            results, _, text, _ = self.play("haptics " + scenario)
+            self.assertEqual((results["haptics_removed"], results["finished"]), ("yes", "yes"))
+            self.assertIn("changed meanwhile", text)
+        # An import that leads nowhere is not touched.
+        results, _, text, _ = self.play("haptics leads-nowhere")
+        self.assertEqual((results["haptics"], results["haptics_removed"], results["finished"]), ("installed", "yes", "yes"))
+        self.assertRegex(text, r"changed: 0x123450 instead of 0x300000 protection=0xffffffff module=none code=\n")
+        self.assertIn("hooks=1/1 ", text)
 
     def test_hooks_are_removed_when_the_test_ends_early(self):
         # play() checks that they are, and that a console that wakes up is left alone.
