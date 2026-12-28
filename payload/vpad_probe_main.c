@@ -2,11 +2,12 @@
  * Guided hardware test for issue 72: can the wireless DS4 that PoorDS4 reads
  * drive one virtual DualSense for the whole console?
  *
- * Developer tool, not part of a release. It hooks no game. It uses PoorDS4's
- * own reader, creates a virtual DualSense for the DS4's user, makes it that
- * user's first pad, sends input to it while a PS5 game is in front, and then
- * brings the game's vibration back to the DS4. The player is asked what
- * happened.
+ * Developer tool, not part of a release. It uses PoorDS4's own reader, creates
+ * a virtual DualSense for the DS4's user, makes it that user's first pad, sends
+ * input to it while a PS5 game is in front, and then brings the game's
+ * vibration back to the DS4. Input needs no hook in the game. Haptic effects
+ * need two, in its audio functions (vpad_probe_haptics.h). The player is asked
+ * what happened.
  * Everything is written to /data/poords4/vpad-probe.log.
  *
  * What earlier runs on 13.60 showed, and what the design rests on:
@@ -27,8 +28,12 @@
  *   was read by its id. A test that waited for the player to get into the game
  *   led nowhere then. So nothing may depend on a game that reacts, except the
  *   part that comes after the player said that it does.
+ * - With the DS4 off and on again before the game was started, the same game
+ *   reacted once more. The console asks who uses the DS4 then.
  * - What the game sends for the motors arrives in bytes 3 and 4 of the virtual
- *   pad's remote setting.
+ *   pad's remote setting. In that game it was next to nothing: pulses of 50 ms
+ *   at a fifth of the strength, which a motor of the DS4 hardly follows. Its
+ *   real effects are haptic audio, which the virtual pad does not get.
  * - In this process scePadOpen refuses the user with 0x809b0081, so which pad
  *   is the user's first one is looked up in the reader's process.
  *
@@ -75,6 +80,7 @@
 #define PROBE_SILENT_MS UINT64_C(200)       /* as in PoorDS4's own rumble: the DS4 stopped sending, */
 #define PROBE_LINK_OLD_MS UINT64_C(1000)    /* and its link may be another one after that */
 #define PROBE_CHIP_LEAD_MS 150u
+#define PROBE_HOOK_WAIT_MS UINT64_C(30000)
 #define PROBE_RUMBLE_MS UINT64_C(45000)     /* three looks for the pad and the longest start-up test */
 
 extern int32_t sceUserServiceInitialize(void *params);
@@ -140,6 +146,9 @@ static struct {
     int setting_known;
     unsigned setting_changes, setting_errors;
     uint8_t large, small;   /* the motors, as the game wants them now */
+    ProbePulse pulse[2];    /* the same, long enough to be felt */
+    int vibrating;
+    unsigned vibrations;    /* times that the DS4 began to vibrate for a game */
     unsigned peak_large, peak_small, pulses;
 
     int rumble_on;          /* the writer runs */
@@ -152,6 +161,7 @@ static struct {
     pid_t game_pid;
     uint32_t game_app, focus_app;
     int overlay, game_front, game_seen;
+    uint64_t front_ms;      /* since when it is in front */
     unsigned front_frames;
     unsigned presses;       /* of these, the ones with a button pressed */
     GameFocusSlot returning;    /* controls held since before the game was in front */
@@ -232,6 +242,18 @@ probe_elevate(void)
     if (kernel_set_ucred_authid(self, PROBE_AUTH_PAD) != 0) return -1;
     P.elevated = 1;
     return kernel_set_ucred_caps(self, caps) == 0 ? 0 : -1;
+}
+
+/* 0: the payload's own credentials, with which PoorDS4 does its work. 1: back
+ * to the raised ones. */
+static void
+probe_credentials(int raised)
+{
+    uint8_t caps[16];
+    if (!P.elevated) return;
+    memset(caps, 0xff, sizeof(caps));
+    (void)kernel_set_ucred_caps(getpid(), raised ? caps : P.saved_caps);
+    (void)kernel_set_ucred_authid(getpid(), raised ? PROBE_AUTH_PAD : P.saved_authid);
 }
 
 /* ---- kernel log ------------------------------------------------------- */
@@ -429,6 +451,7 @@ probe_poll_game(uint64_t now)
     int front = probe_game_front(P.game_app, P.focus_app, P.overlay);
     if (front == P.game_front) return;
     P.game_front = front;
+    P.front_ms = now;
     poords4_log("[probe] game in front=%d focus=0x%08x overlay=%d\n", front, P.focus_app, P.overlay);
     if (front && !P.game_seen) {
         P.game_seen = 1;
@@ -452,12 +475,22 @@ probe_poll_sleep(uint64_t now)
     g_probe_stop = 1;
 }
 
-/* Tells the writer about the DS4 and passes the motors on. Nothing may be
- * written to a DS4 that is off: the chip would keep it, for all pads. */
+static void probe_resume_clock(void);
+#include "vpad_probe_haptics.h"
+
+/* Tells the writer about the DS4 and passes the motors on, the stronger one of
+ * the game's ordinary vibration and its haptic effects. Nothing may be written
+ * to a DS4 that is off: the chip would keep it, for all pads. */
 static void
 probe_drive_rumble(uint64_t now)
 {
     if (!P.rumble_on) return;
+    uint8_t large = probe_pulse(&P.pulse[0], hap_plain(P.large, PROBE_STRENGTH), now, P.game_front);
+    uint8_t small = probe_pulse(&P.pulse[1], hap_plain(P.small, PROBE_STRENGTH), now, P.game_front);
+    if (P.game_front && H.large > large) large = H.large;
+    if (P.game_front && H.small > small) small = H.small;
+    if ((large || small) && !P.vibrating) P.vibrations++;
+    P.vibrating = large || small;
     int changed = P.pad.connected && P.pad.timestamp != P.stamp;
     if (changed) {
         P.stamp = P.pad.timestamp;
@@ -468,7 +501,7 @@ probe_drive_rumble(uint64_t now)
     /* Each connection has its own id, and 0 stands for none. */
     ds4_bt_writer_pad(P.ds4_gone || !P.pad.connected || quiet >= PROBE_LINK_OLD_MS ? 0 : P.ds4_id);
     ds4_bt_writer_input(1, changed);
-    ds4_bt_writer_feed(P.large, P.small);
+    ds4_bt_writer_feed(large, small);
     ds4_bt_writer_tick();
 }
 
@@ -550,6 +583,7 @@ probe_tick(void)
         }
         probe_poll_setting(now);
     }
+    probe_haptics_poll(now);
     probe_drive_rumble(now);
     probe_log_status(now);
     usleep(PROBE_TICK_US);
@@ -1041,7 +1075,7 @@ probe_play(const char *key, const char *text)
     uint64_t start = probe_ms(), shown = start;
     unsigned inserts = P.inserts, errors = P.insert_errors, changes = P.setting_changes;
     P.frames = P.disconnected = P.intercepted = P.read_errors = P.front_frames = P.presses = 0;
-    P.peak_large = P.peak_small = P.pulses = 0;
+    P.peak_large = P.peak_small = P.pulses = P.vibrations = 0;
     probe_notify(text);
     while (probe_ms() - start < PROBE_GAME_MS) {
         if (probe_tick() != 0) break;
@@ -1061,6 +1095,8 @@ probe_play(const char *key, const char *text)
                 P.disconnected, P.intercepted, P.read_errors, P.inserts - inserts, P.insert_errors - errors);
     poords4_log("RESULT motors_%s=%u peaks=%u/%u setting_changes=%u setting_errors=%u\n", key,
                 P.pulses, P.peak_large, P.peak_small, P.setting_changes - changes, P.setting_errors);
+    poords4_log("RESULT vibrations_%s=%u haptic_blocks=%u hooked_games=%u\n", key, P.vibrations, H.blocks,
+                H.installs);
     return g_probe_stop ? -1 : 0;
 }
 
@@ -1147,13 +1183,9 @@ probe_find_game(void)
     probe_first_pad("rebound");
     int reacts = 0;
     for (unsigned round = 0; round < 2u && !reacts; ++round) {
-        unsigned screens = P.other_screens;
         if (probe_off_and_on(rounds[round].step, rounds[round].text) != 0) return -1;
         probe_first_pad(rounds[round].step);
         probe_log_table(rounds[round].step);
-        if (P.other_screens != screens)
-            (void)probe_ask("user_screen_seen", "PoorDS4 test: did the PS5 ask on the screen who is using the "
-                                                "controller?", 60000);
         if (!probe_ready()) return -1;
         reacts = probe_try_game(rounds[round].step);
     }
@@ -1167,8 +1199,6 @@ static int
 probe_start_rumble(void)
 {
     ScePadData neutral;
-    uint8_t caps[16];
-    memset(caps, 0xff, sizeof(caps));
     probe_notify("PoorDS4 test: now the vibration. Keep the DS4 on. In a few seconds it vibrates once.");
     P.stamp_ms = probe_ms();
     P.rumble_on = ds4_bt_writer_start();
@@ -1180,15 +1210,13 @@ probe_start_rumble(void)
         if (probe_wait(BTW_JOIN_MS - PROBE_CHIP_LEAD_MS) != 0) return -1;
         probe_neutral(&neutral, sceKernelGetProcessTime());
         probe_insert(&neutral);
-        (void)kernel_set_ucred_caps(getpid(), P.saved_caps);
-        (void)kernel_set_ucred_authid(getpid(), P.saved_authid);
+        probe_credentials(0);
         uint64_t start = probe_ms();
         while (P.rumble == PROBE_RUMBLE_NONE && probe_ms() - start < 1000u) {
             usleep(1000);
             ds4_bt_writer_tick();
         }
-        (void)kernel_set_ucred_authid(getpid(), PROBE_AUTH_PAD);
-        (void)kernel_set_ucred_caps(getpid(), caps);
+        probe_credentials(1);
         probe_resume_clock();
         while (P.rumble < PROBE_RUMBLE_READY && probe_ms() - start < PROBE_RUMBLE_MS) {
             if (probe_tick() != 0) return -1;
@@ -1210,11 +1238,17 @@ probe_try_rumble(void)
         return 0;
     }
     (void)probe_ask("rumble_test_felt", "PoorDS4 test: did the DS4 vibrate just now?", 60000);
+    /* Now the game's haptic effects. Without them the ordinary vibration is
+     * still worth a try. */
+    H.on = 1;
+    uint64_t start = probe_ms();
+    while (!H.pid && !H.over && probe_ms() - start < PROBE_HOOK_WAIT_MS)
+        if (probe_tick() != 0) return -1;
     const char *text = "PoorDS4 test: play on where the game vibrates. When you are done, hold L3 and R3 together for "
                        "3 seconds in the game.";
     for (unsigned round = 0; round < 2u && probe_ready(); ++round) {
         if (probe_play("rumble", text) != 0) return -1;
-        if (P.pulses) break;
+        if (P.vibrations) break;
         text = "PoorDS4 test: no vibration from the game yet. Play on where it should vibrate, then hold L3 and R3 "
                "together for 3 seconds.";
     }
@@ -1267,6 +1301,8 @@ probe_cleanup(void)
     P.forwarding = 0;
     ds4_bt_writer_quit();       /* its own thread stops the motors and closes the chip */
     probe_let_it_wake();
+    H.on = 0;
+    probe_haptics_remove();
     (void)probe_remove_pad();
     ds4_bt_writer_stop();
     probe_let_it_wake();
@@ -1316,7 +1352,7 @@ main(void)
     (void)sigaction(SIGTERM, &action, NULL);
     (void)sigaction(SIGINT, &action, NULL);
     (void)sigaction(SIGHUP, &action, NULL);
-    poords4_log("[probe] virtual pad probe version=6 poords4=%s firmware=0x%08x\n",
+    poords4_log("[probe] virtual pad probe version=7 poords4=%s firmware=0x%08x\n",
                 POORDS4_VERSION, kernel_get_fw_version());
 
     int32_t pad_result = -1;

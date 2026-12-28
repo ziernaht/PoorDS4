@@ -316,6 +316,28 @@ probe_loop_result(const ProbeLoopTest *test)
     return test->frames[0] >= 10 && test->frames[1] >= 10 ? 0 : -1;
 }
 
+/* A motor of a DS4 takes a while to turn, and games send pulses for a DualSense
+ * that are over by then. So each one lasts for a moment. */
+#define PROBE_PULSE_MS 120u
+typedef struct {
+    uint8_t value;
+    uint64_t until_ms;
+} ProbePulse;
+
+/* What to write for a motor value. on: the game may be felt at all. */
+static inline uint8_t
+probe_pulse(ProbePulse *pulse, uint8_t value, uint64_t now_ms, int on)
+{
+    if (!on)
+        pulse->value = 0;
+    else if (value > pulse->value) {
+        pulse->value = value;
+        pulse->until_ms = now_ms + PROBE_PULSE_MS;
+    } else if (now_ms >= pulse->until_ms)
+        pulse->value = value;
+    return pulse->value;
+}
+
 /* Answers and the end of the game test are held stick buttons. */
 typedef struct {
     int armed;

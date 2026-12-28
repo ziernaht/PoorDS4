@@ -139,4 +139,19 @@ published, and that the pad's channel numbers differ was seen in a
 [linux-bluetooth trace](https://www.spinics.net/lists/linux-bluetooth/msg42771.html).
 No code of any of these is included.
 
+That GTA VI plays its haptics only when `sceAudioOut2PortGetState` reports a
+controller on the haptic port is known from the notes of
+[FruityMusic](https://github.com/hadobedo/FruityMusic) by hadobedo
+(GPL-3.0-or-later). No code of it is included.
+
+The experimental haptics (`payload/haptic_tap_game.h`, `payload/ds4_haptics.h`
+and their part of `payload/wireless_ds4.c`) are adapted from the same branch
+(696b2ea and 1034ddf, GPL-3.0-or-later): the hook on
+`sceAudioOut2PortSetAttributes` with its gateway and the handling of an optional
+import, the integer sample conversion, the split into lows for the large motor
+and highs for the small one, the threshold of 9 %, and the rule for effects on
+one side. That work credits
+[KytyPS5 pull request 1397](https://github.com/KytyPS5/KytyPS5/pull/1397) by
+HamsterCL for the idea of splitting the audio into two bands.
+
 PoorDS4 is distributed under GPL-3.0-or-later. See [LICENSE](LICENSE).

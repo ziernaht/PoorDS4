@@ -37,13 +37,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('elf', type=Path)
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--kind', choices=('reader','game'), default='reader')
+    parser.add_argument('--kind', choices=('reader','game','haptics'), default='reader')
     args = parser.parse_args()
     symbols = subprocess.run(['llvm-nm', '-n', '--defined-only', str(args.elf)],
                              capture_output=True, text=True, check=True).stdout
     addresses = {}
-    names = ('remote_pad_reader_stub','remote_pad_reader_stub_end') if args.kind == 'reader' else (
-        'game_pad_read_state_stub','game_pad_bridge_stub_end')
+    # haptics: the end of the game's range, which the virtual pad test copies alone
+    names = {'reader': ('remote_pad_reader_stub','remote_pad_reader_stub_end'),
+             'game': ('game_pad_read_state_stub','game_pad_bridge_stub_end'),
+             'haptics': ('game_audio2_set_attributes_stub','game_pad_bridge_stub_end')}[args.kind]
     for line in symbols.splitlines():
         fields = line.split()
         if len(fields) == 3 and fields[2] in names:
