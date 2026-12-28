@@ -210,6 +210,8 @@ static struct {
     int muted_question, looking, questions, tries, games, game_virtual, broken;
     uint64_t cross_from, cross_to, announce_at, sleep_at, vibrates_from;
     unsigned seen_felt;
+    uint64_t join_at, takes_at, leave_at;       /* a real DualSense */
+    int joined, unassigned;
     uint64_t crash_at;
     /* the game's process: its imports, and what was put into it */
     struct {
@@ -301,7 +303,8 @@ static void klog(const char *format, ...) {
 }
 static void table(void) {
     klog("<118>[SceShellUI][Pss] ConnectedDeviceStatus: count=3\n");
-    if (W.ds4_on) klog("<118>[SceShellUI][Pss]   [o][0x%016x][0x1c15c72f][DUALSHOCK4]\n", W.ds4_id);
+    if (W.ds4_on) klog("<118>[SceShellUI][Pss]   [o][0x%016x][0x%08x][DUALSHOCK4]\n", W.ds4_id, W.unassigned ? 0xffffffffu : USER);
+    if (W.joined) klog("<118>[SceShellUI][Pss]   [o][0x0000000000080301][0x1c15c72f][DUALSENSE ]\n");
     if (W.pad) klog("<118>[SceShellUI][Pss]   [o][0x000000000005030d][0x%08x][DUALSENSE ]\n",
                     W.bound ? USER : 0xffffffffu);
 }
@@ -329,6 +332,19 @@ static int sim_usleep(unsigned us) {
         W.off_at = 0; W.ds4_on = 0; W.lost_at = ms(); W.lost_id = W.ds4_id;
         W.removed_line_at = ms() + 15;
     }
+    /* As in the run of v8: it joins, gets the user, and the DS4 goes off. */
+    if (W.join_at && ms() >= W.join_at) {
+        W.join_at = 0; W.joined = 1; W.takes_at = ms() + 1400;
+        klog("<118>[Umm] processMbusEvent() event=DEVICE_ADDED deviceId=0x80301 deviceType=22 userId=0x0(0)\n");
+        klog("<118>#LOGIN MGR# Receive Event : SCE_MBUS_EVENT_DEVICE_ADDED [DeviceId:0x80301][type:1][subType:22][capabilityBattery:1]\n");
+        table();
+    }
+    if (W.takes_at && ms() >= W.takes_at) { W.takes_at = 0; W.off_at = ms(); W.home_from = ms(); }
+    if (W.leave_at && ms() >= W.leave_at) {
+        W.leave_at = 0; W.joined = 0;
+        klog("<118>[Umm] processMbusEvent() event=DEVICE_REMOVED deviceId=0x80301 deviceType=22 userId=0x1c15c72f(471189295)\n");
+        table();
+    }
     if (W.stop_at && ms() >= W.stop_at) {   /* in the middle of a press */
         int fd = (open)(POORDS4_DATA_DIR "/stop-vpad-probe", O_CREAT | O_WRONLY, 0600);
         if (fd >= 0) close(fd);
@@ -346,6 +362,7 @@ static int sim_usleep(unsigned us) {
         table();
     }
     if (W.on_at && ms() >= W.on_at) {
+        W.unassigned = W.joined || is("never-chosen");
         W.on_at = 0; W.ds4_on = 1; W.ds4_since = ms(); W.flipped = 0; W.id_attempts = 0;
         W.home_from = W.game_to_front ? ms() : 0;       /* the PS button leads out of the game */
         if (!is("same-id")) W.ds4_id += 0x60000;
@@ -405,6 +422,9 @@ static int sim_ioctl(int fd, unsigned long request, void *argument) {
 static int32_t bind_device(uint64_t id, int32_t user) {
     system_call();
     if (id == W.ds4_id && user == USER) {
+        if (is("assign-refused") && W.unassigned) return (int32_t)0x80b60002;
+        if (W.unassigned && ms() < W.ds4_since + 5000) W.wrong = 1;     /* the player may still choose */
+        W.unassigned = 0;
         if (is("rebind-refused")) return (int32_t)0x80b60002;
         if (is("rebind-flips")) W.flipped = 1;
         table();
@@ -971,6 +991,15 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
     system_call();
     printf("SCREEN %s\n", text);
     if (strstr(text, "game found") || strstr(text, "DS4 is off") || strstr(text, "ends here")) return 0;
+    if (strstr(text, "turn the other controller off")) {
+        if (!W.joined) W.wrong = 1;
+        static int heard;
+        if (heard++) return 0;
+        if (!is("stays-on")) W.leave_at = ms() + 10000;
+        W.on_at = ms() + 13000;
+        return 0;
+    }
+    if (strstr(text, "go back to the game")) { W.home_from = 0; return 0; }
     /* Reminders. This player has understood it the first time, or not at all. */
     static char last[300];
     int reminder = !strcmp(text, last);
@@ -1010,6 +1039,7 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
         if (is("overlay")) { W.overlay_from = ms() + 15000; W.overlay_to = ms() + 18000; }
         /* In the middle of a press. */
         if (is("drops-in-game")) { W.off_at = (ms() + 15000) / 1000 * 1000 + 800; W.on_at = W.off_at + 6000; }
+        if (is("dualsense-joins") && W.games == 1) W.join_at = ms() + 18000;
         if (is("rest-mode")) W.slept = 1;
         if (is("stop-file")) W.stop_at = (ms() + 15000) / 1000 * 1000 + 600;
     } else if (strstr(text, "game vibrates") || strstr(text, "Play on, then") || strstr(text, "it should vibrate")) {
@@ -1036,7 +1066,7 @@ int32_t sceKernelSendNotificationRequest(int a, void *request, size_t n, int b) 
     } else if (strstr(text, "now the vibration")) {
         W.press_to = ms() + 2500;
     } else if (strstr(text, "turn the DS4 off")) {
-        W.game_from = W.game_to_front = W.home_from = 0;
+        if (!is("leaves-it-open")) W.game_from = W.game_to_front = W.home_from = 0;
         W.off_at = ms() + 9000;
         W.on_at = is("stays-off") ? 0 : W.off_at + (is("back-at-once") ? 10 : is("slow-player") ? 50000 : 6000);
         if (is("keeps-it-on")) W.off_at = W.on_at = 0;
@@ -1463,6 +1493,40 @@ class VirtualPadProbe(unittest.TestCase):
                                  ("early", "yes", "1"))
         results, _, _, _ = self.play("haptics naps ends-asleep")
         self.assertEqual((results["finished"], results["haptics_removed"]), ("early", "game-closed"))
+
+    def test_another_controller_takes_over(self):
+        # A real DualSense for the same user: the console turns the DS4 off.
+        results, world, text, screen = self.play("haptics dualsense-joins")
+        self.assertEqual((results["other_controller"], results["return_start"], results["works"],
+                          results["game_rumble_felt"], results["finished"], world["games"]),
+                         ("left", "yes", "yes", "yes", "yes", "1"))
+        self.assertEqual(text.count("RESULT other_controller="), 2)
+        self.assertLess(text.index("other_controller=joined id=0x80301"), text.index("DS4 is off", text.index("in front=1")))
+        self.assertEqual(screen.count("turn the other controller off"), 1)
+        # The game was started after the virtual pad, so it may stay open.
+        self.assertEqual((screen.count("start a PS5 game now"), screen.count("go back to the game")), (1, 1))
+        self.assertNotIn("assign", results)
+        # It stays on, and nobody chooses a user for the DS4.
+        results, world, text, screen = self.play("haptics dualsense-joins stays-on")
+        self.assertEqual((results["other_controller"], results["assign"], results["works"], results["finished"], world["games"]),
+                         ("joined", "ok", "yes", "yes", "1"))
+        self.assertEqual(text.count("RESULT assign="), 1)
+        self.assertGreater(screen.count("turn the other controller off"), 2)
+        shown = [float(at) for at in re.findall(r"^ *([\d.]+) .*turn the other controller off", text, re.M)]
+        self.assertGreater(min(b - a for a, b in zip(shown, shown[1:])), 19.9)
+
+    def test_old_game_must_be_closed(self):
+        # A game from before the DS4 went off again is no use.
+        _, _, _, screen = self.play("ds4-always-first leaves-it-open")
+        self.assertEqual((screen.count("start a PS5 game now"), screen.count("go back to the game")), (2, 0))
+
+    def test_ds4_without_a_user(self):
+        results, _, text, screen = self.play("never-chosen")
+        self.assertEqual((results["assign"], results["works"], results["finished"]), ("ok", "yes", "yes"))
+        self.assertNotIn("turn the other controller off", screen)
+        results, _, text, _ = self.play("never-chosen assign-refused")
+        self.assertEqual((text.count("RESULT assign=failed result=0x80b60002"), results["finished"]), (3, "yes"))
+        self.assertRegex(self.play("plain")[2], r"status ds4=1 .* pressed=[1-9]\d* read_errors=")
 
     def test_ds4_drops_while_it_vibrates(self):
         # play() checks that nothing is written to it while it is off.

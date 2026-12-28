@@ -38,6 +38,11 @@
  *   system's. PoorDS4 leaves such a game alone, and so did the hooks for the
  *   haptic audio. Ordinary vibration was felt then. So the hooks go beside
  *   other ones now, and into the game while it starts.
+ * - Those hooks worked then: the game asked for its pad's haptics all the
+ *   time, and was told that there are some. But a real DualSense was turned on
+ *   for the same user meanwhile, and the console turned the DS4 off. When the
+ *   DS4 came back nobody chose a user for it. So another controller is noticed
+ *   now, and a DS4 that stays without a user is assigned.
  * - In this process scePadOpen refuses the user with 0x809b0081, so which pad
  *   is the user's first one is looked up in the reader's process.
  *
@@ -79,6 +84,9 @@
 #define PROBE_START_MS (UINT64_C(5) * 60u * 1000u)  /* to start a game, and to answer about it */
 #define PROBE_FRONT_MS UINT64_C(15000)      /* a game is open for this long before it is asked about */
 #define PROBE_REMIND_MS UINT64_C(45000)
+#define PROBE_OTHER_MS UINT64_C(20000)      /* between two warnings about another controller */
+#define PROBE_ASSIGN_MS UINT64_C(5000)      /* the player gets this long to choose the DS4's user */
+#define PROBE_ASSIGN_TRIES 3u
 #define PROBE_STATUS_MS UINT64_C(15000)
 #define PROBE_SETTING_MS UINT64_C(8)
 #define PROBE_SILENT_MS UINT64_C(200)       /* as in PoorDS4's own rumble: the DS4 stopped sending, */
@@ -125,6 +133,10 @@ static struct {
     uint32_t ds4_id;        /* the system's id of the DS4 that is read */
     uint32_t ds4_next;      /* the id of a DS4 that connected since */
     int ds4_gone;           /* until the DS4 is read again */
+    uint64_t assign_ms;     /* when it came back, 0: its user is settled */
+    unsigned assign_tries;
+    uint64_t other_pad;     /* a real DualSense that connected meanwhile */
+    uint64_t other_ms;
     int32_t own_handle;     /* the DS4 in this process, 0 when the reader has it */
     int32_t user_handle;    /* the user's pad, when the reader's process had it open before */
     PoorDS4PadSource source;
@@ -134,6 +146,7 @@ static struct {
     uint64_t frame_ms;
     ScePadData pad;
     unsigned frames, disconnected, intercepted, read_errors;
+    unsigned pressed;       /* reports with a button, wherever it went */
 
     int32_t handle;         /* virtual pad, 0 when there is none */
     uint64_t virtual_id;
@@ -297,9 +310,19 @@ probe_klog_line(char *line)
     uint64_t id = probe_device_event(line, "DEVICE_REMOVED", &type);
     if (id && id == P.ds4_id) P.ds4_gone = 1;
     if (id && id == P.ds4_next) P.ds4_next = 0;
+    if (id && id == P.other_pad) {
+        P.other_pad = 0;
+        poords4_log("RESULT other_controller=left id=0x%llx\n", (unsigned long long)id);
+    }
     id = probe_device_event(line, "DEVICE_ADDED", &type);
     /* The line of the connection that is read already may come late. */
     if (id && type == PROBE_SUBTYPE_DS4 && (id != P.ds4_id || P.ds4_gone)) P.ds4_next = (uint32_t)id;
+    /* The console keeps one real controller for a user and turns the DS4 off. */
+    if (id && type == PROBE_SUBTYPE_DUALSENSE && P.virtual_id && id != P.virtual_id && id != P.other_pad) {
+        P.other_pad = id;
+        P.other_ms = 0;
+        poords4_log("RESULT other_controller=joined id=0x%llx\n", (unsigned long long)id);
+    }
     uint64_t asked = probe_user_screen(line);
     if (asked) {
         int ours = asked == P.virtual_id;
@@ -409,6 +432,7 @@ probe_poll_reader(uint64_t now)
     P.frames++;
     P.frame_ms = now;
     if (pad.buttons & PROBE_BTN_INTERCEPTED) P.intercepted++;
+    P.pressed += (pad.buttons & ~PROBE_BTN_INTERCEPTED) != 0;
     P.pad = pad;
 }
 
@@ -416,6 +440,28 @@ static int
 probe_reader_live(uint64_t now)
 {
     return P.reader_pid > 0 && !P.ds4_gone && P.pad.connected && now - P.frame_ms < 500u;
+}
+
+static void probe_resume_clock(void);
+
+/* Warns about another controller, and gives a DS4 that came back to its user
+ * when the player did not. */
+static void
+probe_poll_pads(uint64_t now)
+{
+    if (P.other_pad && (!P.other_ms || now - P.other_ms >= PROBE_OTHER_MS)) {
+        P.other_ms = now;
+        probe_notify("PoorDS4 test: turn the other controller off, hold its PS for 10 seconds. It turns the DS4 off. "
+                     "Then press PS on the DS4.");
+    }
+    if (!P.assign_ms || now - P.assign_ms < PROBE_ASSIGN_MS) return;
+    const ProbeDevice *ds4 = probe_table_find(&P.table, P.ds4_id);
+    P.assign_ms = 0;
+    if (!ds4 || !P.bind || ds4->user == (uint32_t)P.source.user_id) return;
+    int32_t result = P.bind(P.ds4_id, P.source.user_id);
+    probe_resume_clock();
+    poords4_log("RESULT assign=%s result=0x%08x\n", result == 0 ? "ok" : "failed", (uint32_t)result);
+    if (++P.assign_tries < PROBE_ASSIGN_TRIES) P.assign_ms = now;
 }
 
 /* The same system flags as PoorDS4's supervisor (update_game_focus). A poll
@@ -478,7 +524,6 @@ probe_poll_sleep(uint64_t now)
     g_probe_stop = 1;
 }
 
-static void probe_resume_clock(void);
 #include "vpad_probe_haptics.h"
 
 /* Tells the writer about the DS4 and passes the motors on, the stronger one of
@@ -536,9 +581,9 @@ probe_log_status(uint64_t now)
 {
     if (now - P.status_ms < PROBE_STATUS_MS) return;
     P.status_ms = now;
-    poords4_log("[probe] status ds4=%d game_in_front=%d reports=%u in_game=%u presses=%u read_errors=%u "
-                "inserts=%u insert_errors=%u\n", probe_reader_live(now), P.game_front, P.frames, P.front_frames,
-                P.presses, P.read_errors, P.inserts, P.insert_errors);
+    poords4_log("[probe] status ds4=%d game_in_front=%d reports=%u in_game=%u presses=%u pressed=%u "
+                "read_errors=%u inserts=%u insert_errors=%u\n", probe_reader_live(now), P.game_front, P.frames,
+                P.front_frames, P.presses, P.pressed, P.read_errors, P.inserts, P.insert_errors);
 }
 
 /* Returns 0 to go on, -1 when the test has to end. */
@@ -559,6 +604,7 @@ probe_tick(void)
     probe_poll_klog();
     uint32_t before = P.sequence;
     probe_poll_reader(now);
+    probe_poll_pads(now);
     probe_poll_game(now);
     /* An answer is accepted while the button is still down. Its rest must not
      * reach the game either. */
@@ -1038,6 +1084,7 @@ probe_follow_ds4(const char *when)
 {
     uint64_t start = probe_ms(), shown = start;
     unsigned screens = P.user_screens, others = P.other_screens;
+    P.assign_ms = 0;
     for (unsigned attempt = 0; attempt < 3u; ++attempt) {
         poords4_log("[probe] DS4 is off, reported=%d\n", P.ds4_gone);
         while (!P.ds4_next && probe_ds4_lost()) {
@@ -1056,6 +1103,8 @@ probe_follow_ds4(const char *when)
             break;
         }
         if (probe_start_forwarding(when) == 0) {
+            P.assign_ms = probe_ms();
+            P.assign_tries = 0;
             poords4_log("RESULT return_%s=yes after=%llums user_screens=%u other_screens=%u\n", when,
                         (unsigned long long)(probe_ms() - start), P.user_screens - screens,
                         P.other_screens - others);
@@ -1135,6 +1184,7 @@ probe_try_game(const char *step)
     char key[48];
     int answer = -1;
     uint64_t start = probe_ms(), shown = 0, front = 0;
+    const pid_t open_before = P.game_pid;
     P.frames = P.front_frames = P.presses = P.read_errors = 0;
     while (!front || probe_ms() - front < PROBE_FRONT_MS) {
         uint64_t now = probe_ms();
@@ -1145,11 +1195,17 @@ probe_try_game(const char *step)
         }
         if (!front && (!shown || now - shown >= PROBE_REMIND_MS)) {
             shown = now;
-            probe_notify("PoorDS4 test: start a PS5 game now. If one is open already, close it first. "
+            /* One that was started after the virtual pad is fine. */
+            probe_notify(P.game_pid > 0 && P.game_pid != open_before ?
+                         "PoorDS4 test: go back to the game. A question follows there." :
+                         "PoorDS4 test: start a PS5 game now. If one is open already, close it first. "
                          "A question follows when it runs.");
         }
         if (probe_tick() != 0) return -1;
-        if (probe_ds4_lost() && probe_follow_ds4("start") != 0) return -1;
+        if (probe_ds4_lost()) {
+            if (probe_follow_ds4("start") != 0) return -1;
+            shown = 0;
+        }
         front = !P.game_front ? 0 : front ? front : probe_ms();
     }
     (void)snprintf(key, sizeof(key), "game_reacts_%s", step);
@@ -1269,7 +1325,7 @@ probe_try_rumble(void)
 static void
 probe_run(void)
 {
-    probe_notify("PoorDS4 pad test: turn on your DS4 and wait. Do not turn on another controller.");
+    probe_notify("PoorDS4 pad test: turn on your DS4 and wait. Keep all other controllers off until the end, a DualSense too.");
     if (probe_start_reader(120000) != 0) {
         poords4_log("RESULT reader=not-found\n");
         probe_notify("PoorDS4 test: no DS4 found. Nothing was changed.");
@@ -1359,7 +1415,7 @@ main(void)
     (void)sigaction(SIGTERM, &action, NULL);
     (void)sigaction(SIGINT, &action, NULL);
     (void)sigaction(SIGHUP, &action, NULL);
-    poords4_log("[probe] virtual pad probe version=8 poords4=%s firmware=0x%08x\n",
+    poords4_log("[probe] virtual pad probe version=9 poords4=%s firmware=0x%08x\n",
                 POORDS4_VERSION, kernel_get_fw_version());
 
     int32_t pad_result = -1;
